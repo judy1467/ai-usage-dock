@@ -31,7 +31,7 @@ public sealed record AppSettings(
     public static AppSettings CreateDefault() => new(
         Schema: 1,
         PollSeconds: new PollSettings(),
-        Pinned: new[] { "gemini-4-argon", "gemini-3.8-flash", "claude-opus-5-5" },
+        Pinned: new[] { "Gemini Models", "Claude and GPT models" },
         Currency: "USD",
         Dock: new DockSettings(),
         StartWithWindows: false,
@@ -182,7 +182,7 @@ public sealed class FileSecretStore : ISecretStore
             }
 
             // 삭제 전에 같은 길이의 0으로 덮어쓴다 (best effort).
-            var length = (int)new FileInfo(_path).Length;
+            var length = (int)Math.Min(new FileInfo(_path).Length, 1024 * 1024);
             File.WriteAllBytes(_path, new byte[length]);
             File.Delete(_path);
         }
@@ -309,6 +309,65 @@ public sealed class HistoryStore
         }
 
         return results;
+    }
+
+    public void PruneOlderThan(DateTimeOffset cutoffUtc)
+    {
+        var cutoff = cutoffUtc.ToUniversalTime();
+        lock (_gate)
+        {
+            try
+            {
+                if (!File.Exists(_path))
+                {
+                    return;
+                }
+
+                var lines = File.ReadAllLines(_path, Encoding.UTF8);
+                var kept = new List<string>(lines.Length);
+                var removedAny = false;
+
+                foreach (var line in lines)
+                {
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        removedAny = true;
+                        continue;
+                    }
+
+                    try
+                    {
+                        var dto = JsonSerializer.Deserialize<HistoryLine>(line, Options);
+                        if (dto is not null && dto.Ts.ToUniversalTime() >= cutoff)
+                        {
+                            kept.Add(line);
+                        }
+                        else
+                        {
+                            removedAny = true;
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        removedAny = true;
+                    }
+                }
+
+                if (!removedAny)
+                {
+                    return;
+                }
+
+                var tmp = _path + ".tmp";
+                var content = kept.Count == 0 ? string.Empty : string.Join("\n", kept) + "\n";
+                File.WriteAllText(tmp, content, new UTF8Encoding(false));
+                File.Move(tmp, _path, overwrite: true);
+            }
+            catch (Exception)
+            {
+                // Prune is best effort.
+            }
+        }
     }
 
     private sealed record HistoryLine(

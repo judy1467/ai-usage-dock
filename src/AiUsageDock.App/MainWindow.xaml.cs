@@ -28,6 +28,8 @@ public partial class MainWindow : Window
     private readonly FileSecretStore _secretStore;
     private readonly HistoryStore _historyStore;
     private readonly CacheStore _cacheStore;
+    private readonly HttpClient _dsHttp;
+    private readonly HttpClient _agHttp;
     private readonly UsageStore _store = new();
     private readonly DeepSeekAdapter _deepSeek;
     private readonly AntigravityAdapter _antigravity;
@@ -43,6 +45,8 @@ public partial class MainWindow : Window
     private bool _hiddenForFullscreen;
     private bool _isSettingsOpen;
     private bool _balanceAlertArmed = true;
+    private int _refreshingDeepSeek;
+    private int _refreshingAntigravity;
     private readonly System.Collections.Generic.HashSet<string> _alertedFamilies = new(StringComparer.OrdinalIgnoreCase);
 
     public MainWindow()
@@ -58,8 +62,9 @@ public partial class MainWindow : Window
         _historyStore = new HistoryStore(appDir);
         _cacheStore = new CacheStore(appDir);
         _settings = _settingsStore.Load();
+        ApplyPollIntervals();
 
-        var dsHttp = new HttpClient(new SocketsHttpHandler
+        _dsHttp = new HttpClient(new SocketsHttpHandler
         {
             ConnectTimeout = TimeSpan.FromSeconds(10)
         })
@@ -67,22 +72,26 @@ public partial class MainWindow : Window
             Timeout = TimeSpan.FromSeconds(20)
         };
 
-        var agHttp = new HttpClient(new SocketsHttpHandler
+        _agHttp = new HttpClient(new SocketsHttpHandler
         {
             ConnectTimeout = TimeSpan.FromSeconds(5),
             UseProxy = false,
             SslOptions = new SslClientAuthenticationOptions
             {
                 // Antigravity's language server uses a self-signed certificate on loopback only.
-                RemoteCertificateValidationCallback = (_, _, _, _) => true
+                RemoteCertificateValidationCallback = (sender, _, _, sslErrors) =>
+                    sslErrors == SslPolicyErrors.None ||
+                    (sender is SslStream ssl &&
+                     (string.Equals(ssl.TargetHostName, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                      string.Equals(ssl.TargetHostName, "localhost", StringComparison.OrdinalIgnoreCase)))
             }
         })
         {
             Timeout = TimeSpan.FromSeconds(20)
         };
 
-        _deepSeek = new DeepSeekAdapter(dsHttp, _secretStore);
-        _antigravity = new AntigravityAdapter(agHttp, new AntigravityProcessDiscovery());
+        _deepSeek = new DeepSeekAdapter(_dsHttp, _secretStore);
+        _antigravity = new AntigravityAdapter(_agHttp, new AntigravityProcessDiscovery());
 
         _store.Changed += () => Dispatcher.InvokeAsync(UpdateDockUi);
         SourceInitialized += OnSourceInitialized;
@@ -93,9 +102,28 @@ public partial class MainWindow : Window
             _topmostTimer.Stop();
             _agTimer.Stop();
             _dsTimer.Stop();
+            _flyout?.Close();
+            _flyout = null;
             _tray?.Dispose();
             _tray = null;
+            _dsHttp.Dispose();
+            _agHttp.Dispose();
         };
+    }
+
+    private TimeSpan AntigravityPollInterval =>
+        TimeSpan.FromSeconds(Math.Clamp(_settings.PollSeconds?.Antigravity ?? 30, 5, 3600));
+
+    private TimeSpan DeepSeekPollInterval =>
+        TimeSpan.FromSeconds(Math.Clamp(_settings.PollSeconds?.DeepSeek ?? 300, 30, 86400));
+
+    private string PreferredCurrency =>
+        string.IsNullOrWhiteSpace(_settings.Currency) ? "USD" : _settings.Currency;
+
+    private void ApplyPollIntervals()
+    {
+        _agTimer.Interval = AntigravityPollInterval;
+        _dsTimer.Interval = DeepSeekPollInterval;
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -119,6 +147,7 @@ public partial class MainWindow : Window
         _dsTimer.Tick += (_, _) => _ = RefreshDeepSeekAsync();
         _agTimer.Start();
         _dsTimer.Start();
+        _ = Task.Run(() => _historyStore.PruneOlderThan(DateTimeOffset.UtcNow.AddDays(-30)));
         _ = RefreshAllAsync();
     }
 
@@ -330,16 +359,41 @@ public partial class MainWindow : Window
 
         if (_store.LastGoodDeepSeek is { } deepSeek)
         {
-            var total = deepSeek.Primary.Total;
+            var balance = deepSeek.GetByCurrency(PreferredCurrency);
+            var total = balance.Total;
             if (total < alerts.LowBalance && _balanceAlertArmed)
             {
                 _balanceAlertArmed = false;
-                _tray?.ShowBalloon("DeepSeek 잔액 부족", $"현재 잔액 {deepSeek.Primary.FormatTotal()}");
+                _tray?.ShowBalloon("DeepSeek 잔액 부족", $"현재 잔액 {balance.FormatTotal()}");
             }
             else if (total > alerts.LowBalance * 1.2m)
             {
                 _balanceAlertArmed = true;
             }
+        }
+
+        var quotaGroups = _store.LastGoodAntigravity?.QuotaGroups;
+        if (quotaGroups is { Count: > 0 })
+        {
+            foreach (var group in quotaGroups)
+            {
+                var fraction = QuotaWindows.FromGroup(group).Effective;
+                if (fraction is not double value)
+                {
+                    continue;
+                }
+
+                if (value < alerts.LowQuota && _alertedFamilies.Add(group.DisplayName))
+                {
+                    _tray?.ShowBalloon("안티그래비티 쿼터 부족", $"{group.DisplayName} {value * 100:F0}% 남음");
+                }
+                else if (value > alerts.LowQuota * 1.2)
+                {
+                    _alertedFamilies.Remove(group.DisplayName);
+                }
+            }
+
+            return;
         }
 
         var groups = _store.LastGoodAntigravity?.FamilyGroups;

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     AI Usage Dock — 데이터 소스 프로브 (M0 스파이크용)
 
@@ -91,6 +91,33 @@ function Test-DeepSeek {
 }
 
 # ------------------------------------------------------------ Antigravity
+function Invoke-AntigravityRpc {
+    param(
+        [int]$Port,
+        [string]$Csrf,
+        [string]$Path,
+        [string]$Body,
+        [int]$TimeoutSec = 3
+    )
+
+    $uri = "https://127.0.0.1:$Port$Path"
+    $headers = @{ 'x-codeium-csrf-token' = $Csrf; 'Connect-Protocol-Version' = '1' }
+
+    try {
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            return Invoke-RestMethod -Uri $uri -Method Post -SkipCertificateCheck -TimeoutSec $TimeoutSec `
+                -ContentType 'application/json' -Headers $headers -Body $Body
+        }
+
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+        return Invoke-RestMethod -Uri $uri -Method Post -TimeoutSec $TimeoutSec `
+            -ContentType 'application/json' -Headers $headers -Body $Body
+    }
+    catch {
+        return $null
+    }
+}
+
 function Invoke-AntigravityStatus {
     param(
         [int]$Port,
@@ -98,20 +125,12 @@ function Invoke-AntigravityStatus {
         [int]$TimeoutSec = 3
     )
 
-    $uri = "https://127.0.0.1:$Port/exa.language_server_pb.LanguageServerService/GetUserStatus"
     $body = '{"metadata":{"ideName":"antigravity","extensionName":"antigravity","ideVersion":"unknown","locale":"en"}}'
-
-    try {
-        $r = Invoke-RestMethod -Uri $uri -Method Post -SkipCertificateCheck -TimeoutSec $TimeoutSec `
-            -ContentType 'application/json' `
-            -Headers @{ 'x-codeium-csrf-token' = $Csrf; 'Connect-Protocol-Version' = '1' } `
-            -Body $body
-        if ($r -and $null -ne $r.userStatus) { return $r }
-        return $null
-    }
-    catch {
-        return $null
-    }
+    $r = Invoke-AntigravityRpc -Port $Port -Csrf $Csrf `
+        -Path '/exa.language_server_pb.LanguageServerService/GetUserStatus' `
+        -Body $body -TimeoutSec $TimeoutSec
+    if ($r -and $null -ne $r.userStatus) { return $r }
+    return $null
 }
 
 function Get-AntigravityEndpoint {
@@ -119,8 +138,34 @@ function Get-AntigravityEndpoint {
     $proc = $procs | Where-Object { $_.CommandLine -match '--app_data_dir\s+antigravity' } | Select-Object -First 1
     if (-not $proc) { throw "language_server.exe (antigravity) 프로세스가 없습니다. 앱을 실행하세요." }
 
+    # 1) Antigravity v2.35+ daemon discovery file (~/.gemini/antigravity/daemon/hub_*.json)
+    $daemonDir = Join-Path $env:USERPROFILE '.gemini\antigravity\daemon'
+    if (Test-Path $daemonDir) {
+        $daemonFiles = Get-ChildItem -Path $daemonDir -Filter 'hub_*.json' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending
+        foreach ($f in $daemonFiles) {
+            try {
+                $d = Get-Content $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ([int]$d.pid -eq [int]$proc.ProcessId -and $d.httpsPort -and $d.csrfToken) {
+                    $r = Invoke-AntigravityStatus -Port ([int]$d.httpsPort) -Csrf ([string]$d.csrfToken) -TimeoutSec 3
+                    if ($r -and $null -ne $r.userStatus) {
+                        return [pscustomobject]@{
+                            Port = [int]$d.httpsPort
+                            Csrf = [string]$d.csrfToken
+                            Pid = [int]$proc.ProcessId
+                            Source = "daemon/$($f.Name)"
+                            Response = $r
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+
+    # 2) Legacy fallback: --csrf_token from command line
     $csrf = [regex]::Match($proc.CommandLine, '--csrf_token\s+(\S+)').Groups[1].Value
-    if (-not $csrf) { throw "커맨드라인에서 --csrf_token 을 찾지 못했습니다." }
+    if (-not $csrf) { throw "daemon/hub_*.json 또는 커맨드라인(--csrf_token)에서 인증 정보를 찾지 못했습니다." }
 
     $candidatePorts = @()
 
@@ -168,16 +213,16 @@ function Get-AntigravityEndpoint {
         throw "안티그래비티 로컬 포트를 찾지 못했습니다. 후보: $($uniquePorts -join ', ')"
     }
 
-    [pscustomobject]@{ Port = $port; Csrf = $csrf; Pid = $proc.ProcessId; Response = $response }
+    [pscustomobject]@{ Port = $port; Csrf = $csrf; Pid = $proc.ProcessId; Source = 'cmdline'; Response = $response }
 }
 
 function Test-Antigravity {
-    Write-Section "2) Antigravity / GetUserStatus"
+    Write-Section "2) Antigravity / GetUserStatus + RetrieveUserQuotaSummary"
 
     try { $ep = Get-AntigravityEndpoint }
     catch { Write-Host "  FAIL: $($_.Exception.Message)" -ForegroundColor Red; $script:fail++; return }
 
-    Write-Host "  pid=$($ep.Pid)  port=$($ep.Port)  csrf=$(Mask $ep.Csrf)"
+    Write-Host "  pid=$($ep.Pid)  port=$($ep.Port)  source=$($ep.Source)  csrf=$(Mask $ep.Csrf)"
 
     $r = $ep.Response
     if (-not $r -or $null -eq $r.userStatus) {
@@ -191,31 +236,29 @@ function Test-Antigravity {
     Write-Host "  plan : $plan"
     Write-Host "  tier : $($us.userTier.id)"
 
+    $summary = Invoke-AntigravityRpc -Port $ep.Port -Csrf $ep.Csrf `
+        -Path '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary' `
+        -Body '{}' -TimeoutSec 3
+
+    $qGroups = if ($summary -and $summary.response -and $summary.response.groups) { $summary.response.groups } else { $null }
+    if ($qGroups) {
+        Write-Host ""
+        Write-Host "  [통합 쿼터 그룹 (RetrieveUserQuotaSummary)]" -ForegroundColor Cyan
+        foreach ($g in $qGroups) {
+            Write-Host "    * $($g.displayName)" -ForegroundColor White
+            foreach ($b in $g.buckets) {
+                $pct = if ($null -ne $b.remainingFraction) { "{0:N1}%" -f ($b.remainingFraction * 100) } else { '-' }
+                $reset = ConvertTo-LocalStamp $b.resetTime
+                Write-Host ("        {0,-8} {1,7}  reset={2}  ({3})" -f $b.window, $pct, $reset, $b.bucketId) -ForegroundColor Gray
+            }
+        }
+    }
+
     $models = $us.cascadeModelConfigData.clientModelConfigs
     if (-not $models) { Write-Host "  FAIL: clientModelConfigs 없음" -ForegroundColor Red; $script:fail++; return }
 
     Write-Host ""
-    Write-Host ("  {0,-30} {1,8}  {2}" -f 'label', 'remain', 'reset (local)')
-    Write-Host ("  {0,-30} {1,8}  {2}" -f ('-'*30), ('-'*8), ('-'*22))
-
-    $groups = @{}
-    foreach ($m in $models) {
-        $q = $m.quotaInfo
-        $frac = $q.remainingFraction
-        $reset = ConvertTo-LocalStamp $q.resetTime
-        $pct = if ($null -ne $frac) { "{0:N1}%" -f ($frac * 100) } else { '-' }
-        Write-Host ("  {0,-30} {1,8}  {2}" -f $m.label, $pct, $reset)
-
-        $key = "$frac|$($q.resetTime)"
-        if (-not $groups.ContainsKey($key)) { $groups[$key] = @() }
-        $groups[$key] += $m.label
-    }
-
-    Write-Host ""
-    Write-Host "  models=$($models.Count)  quota-groups=$($groups.Count)" -ForegroundColor Green
-    foreach ($k in $groups.Keys) {
-        Write-Host ("    group [{0}] -> {1}" -f ($k.Split('|')[0]), ($groups[$k] -join ', ')) -ForegroundColor DarkGray
-    }
+    Write-Host ("  models=$($models.Count)  quota-groups={0}" -f $(if ($qGroups) { $qGroups.Count } else { 0 })) -ForegroundColor Green
     Write-Host "  OK" -ForegroundColor Green
 }
 

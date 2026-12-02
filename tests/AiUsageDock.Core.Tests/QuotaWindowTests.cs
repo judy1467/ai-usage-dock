@@ -78,5 +78,22 @@ public class QuotaWindowTests
         Assert.Null(pair.Effective);
         Assert.Equal("– / –", QuotaWindows.FormatPair(pair));
     }
+
+    [Fact]
+    public void FromGroup_ExtractsSessionAndWeeklyWindows()
+    {
+        var groups = AntigravityAdapter.ParseQuotaSummary(SummaryJson);
+
+        var gemini = QuotaWindows.FromGroup(groups[0]);
+        Assert.True(gemini.HasAny);
+        Assert.Equal(1.0, gemini.Session!.RemainingFraction!.Value, 6);
+        Assert.Equal(0.8161635, gemini.Weekly!.RemainingFraction!.Value, 6);
+        Assert.Equal(0.8161635, gemini.Effective!.Value, 6);
+        Assert.Equal("100% / 82%", QuotaWindows.FormatPair(gemini));
+
+        var empty = QuotaWindows.FromGroup(null);
+        Assert.False(empty.HasAny);
+        Assert.Null(empty.Effective);
+    }
 }
 

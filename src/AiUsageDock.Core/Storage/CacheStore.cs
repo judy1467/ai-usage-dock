@@ -24,6 +24,7 @@ public sealed class CacheStore
     };
 
     private readonly string _path;
+    private readonly object _gate = new();
 
     public CacheStore(string directoryPath)
     {
@@ -33,47 +34,53 @@ public sealed class CacheStore
 
     public CachedUsage Load()
     {
-        try
+        lock (_gate)
         {
-            if (!File.Exists(_path))
+            try
             {
+                if (!File.Exists(_path))
+                {
+                    return CachedUsage.Empty;
+                }
+
+                var json = File.ReadAllText(_path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    return CachedUsage.Empty;
+                }
+
+                var file = JsonSerializer.Deserialize<CacheFile>(json, Options);
+                if (file is null || file.Schema != 1)
+                {
+                    return CachedUsage.Empty;
+                }
+
+                return new CachedUsage(ToDeepSeek(file.DeepSeek), ToAntigravity(file.Antigravity));
+            }
+            catch (Exception)
+            {
+                // A corrupt cache must never prevent startup.
                 return CachedUsage.Empty;
             }
-
-            var json = File.ReadAllText(_path, Encoding.UTF8);
-            if (string.IsNullOrWhiteSpace(json))
-            {
-                return CachedUsage.Empty;
-            }
-
-            var file = JsonSerializer.Deserialize<CacheFile>(json, Options);
-            if (file is null || file.Schema != 1)
-            {
-                return CachedUsage.Empty;
-            }
-
-            return new CachedUsage(ToDeepSeek(file.DeepSeek), ToAntigravity(file.Antigravity));
-        }
-        catch (Exception)
-        {
-            // A corrupt cache must never prevent startup.
-            return CachedUsage.Empty;
         }
     }
 
     public void Save(DeepSeekSnapshot? deepSeek, AntigravitySnapshot? antigravity)
     {
-        try
+        lock (_gate)
         {
-            var file = new CacheFile(1, FromDeepSeek(deepSeek), FromAntigravity(antigravity));
-            var json = JsonSerializer.Serialize(file, Options);
-            var tmp = _path + ".tmp";
-            File.WriteAllText(tmp, json, new UTF8Encoding(false));
-            File.Move(tmp, _path, overwrite: true);
-        }
-        catch (Exception)
-        {
-            // Cache writes are best effort.
+            try
+            {
+                var file = new CacheFile(1, FromDeepSeek(deepSeek), FromAntigravity(antigravity));
+                var json = JsonSerializer.Serialize(file, Options);
+                var tmp = _path + ".tmp";
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                File.Move(tmp, _path, overwrite: true);
+            }
+            catch (Exception)
+            {
+                // Cache writes are best effort.
+            }
         }
     }
 

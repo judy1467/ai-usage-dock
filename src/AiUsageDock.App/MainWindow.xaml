@@ -33,9 +33,9 @@
         <Grid>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="92"/>
-                <ColumnDefinition Width="98"/>
-                <ColumnDefinition Width="98"/>
-                <ColumnDefinition Width="98"/>
+                <ColumnDefinition x:Name="Tile1Column" Width="98"/>
+                <ColumnDefinition x:Name="Tile2Column" Width="98"/>
+                <ColumnDefinition x:Name="Tile3Column" Width="98"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
 
@@ -61,7 +61,7 @@
                 </StackPanel>
             </Grid>
 
-            <Grid Grid.Column="2">
+            <Grid x:Name="Tile2Container" Grid.Column="2">
                 <Border Width="1" Background="#38383F" HorizontalAlignment="Left" Margin="0,2"/>
                 <StackPanel Margin="7,0,3,0" VerticalAlignment="Center">
                     <TextBlock x:Name="Tile2Label" Text="Antigravity 2" FontSize="9" Foreground="#8B949E" TextTrimming="CharacterEllipsis"/>
@@ -70,7 +70,7 @@
                 </StackPanel>
             </Grid>
 
-            <Grid Grid.Column="3">
+            <Grid x:Name="Tile3Container" Grid.Column="3">
                 <Border Width="1" Background="#38383F" HorizontalAlignment="Left" Margin="0,2"/>
                 <StackPanel Margin="7,0,3,0" VerticalAlignment="Center">
                     <TextBlock x:Name="Tile3Label" Text="Antigravity 3" FontSize="9" Foreground="#8B949E" TextTrimming="CharacterEllipsis"/>

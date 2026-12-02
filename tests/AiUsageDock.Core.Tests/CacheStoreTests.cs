@@ -96,6 +96,49 @@ public sealed class CacheStoreTests : IDisposable
         Assert.False(cached.HasAny);
     }
 
+    [Fact]
+    public async System.Threading.Tasks.Task Save_ConcurrentCalls_RemainValidJson()
+    {
+        var store = new CacheStore(_dir);
+        var ds = new DeepSeekSnapshot(
+            new[] { new BalanceInfo("USD", 10.00m, 0m, 10.00m) },
+            IsAvailable: true,
+            FetchedAt: DateTimeOffset.UtcNow);
+
+        var tasks = new System.Threading.Tasks.Task[12];
+        for (var i = 0; i < tasks.Length; i++)
+        {
+            var amount = 10.00m + i;
+            tasks[i] = System.Threading.Tasks.Task.Run(() =>
+                store.Save(
+                    ds with { Balances = new[] { new BalanceInfo("USD", amount, 0m, amount) } },
+                    null));
+        }
+
+        await System.Threading.Tasks.Task.WhenAll(tasks);
+
+        var loaded = store.Load();
+        Assert.NotNull(loaded.DeepSeek);
+        Assert.InRange(loaded.DeepSeek!.Primary.Total, 10.00m, 21.00m);
+    }
+
+    [Fact]
+    public void HistoryStore_PruneOlderThan_RemovesExpiredEntries()
+    {
+        var history = new HistoryStore(_dir);
+        var now = new DateTimeOffset(2026, 12, 2, 9, 0, 0, TimeSpan.Zero);
+        history.Append(new BalanceHistoryPoint(now.AddDays(-45), "USD", 20.00m));
+        history.Append(new BalanceHistoryPoint(now.AddDays(-10), "USD", 15.00m));
+        history.Append(new BalanceHistoryPoint(now.AddDays(-1), "USD", 12.00m));
+
+        history.PruneOlderThan(now.AddDays(-30));
+
+        var remaining = history.LoadRecent(now.AddDays(-60));
+        Assert.Equal(2, remaining.Count);
+        Assert.Equal(15.00m, remaining[0].Total);
+        Assert.Equal(12.00m, remaining[1].Total);
+    }
+
     public void Dispose()
     {
         try

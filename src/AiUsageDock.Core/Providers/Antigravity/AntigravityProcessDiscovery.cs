@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Net.Security;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using AiUsageDock.Core.Abstractions;
 
@@ -38,13 +39,16 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
 
     private readonly Func<IReadOnlyList<(int Pid, string CommandLine)>> _processEnumerator;
     private readonly Func<int, string, CancellationToken, Task<bool>> _portProber;
+    private readonly Func<IReadOnlyList<AntigravityEndpoint>>? _daemonEnumerator;
 
     public AntigravityProcessDiscovery(
         Func<IReadOnlyList<(int Pid, string CommandLine)>>? processEnumerator = null,
-        Func<int, string, CancellationToken, Task<bool>>? portProber = null)
+        Func<int, string, CancellationToken, Task<bool>>? portProber = null,
+        Func<IReadOnlyList<AntigravityEndpoint>>? daemonEnumerator = null)
     {
         _processEnumerator = processEnumerator ?? EnumerateLanguageServerProcesses;
         _portProber = portProber ?? DefaultProbeAsync;
+        _daemonEnumerator = daemonEnumerator ?? (processEnumerator is null ? EnumerateDaemonFiles : null);
     }
 
     public static string? ExtractCsrfToken(string? commandLine)
@@ -107,8 +111,68 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
         return ports.Distinct().OrderBy(p => p).ToList();
     }
 
+    public static AntigravityEndpoint? ParseDaemonJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("pid", out var pidEl) || !pidEl.TryGetInt32(out int pid) || pid <= 0)
+                return null;
+            if (!root.TryGetProperty("httpsPort", out var portEl) || !portEl.TryGetInt32(out int port) || port <= 0 || port > 65535)
+                return null;
+            if (!root.TryGetProperty("csrfToken", out var tokenEl) || tokenEl.GetString() is not { Length: > 0 } token)
+                return null;
+
+            return new AntigravityEndpoint(pid, port, token);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<AntigravityDiscoveryResult> DiscoverAsync(CancellationToken ct = default)
     {
+        if (_daemonEnumerator is not null)
+        {
+            IReadOnlyList<AntigravityEndpoint> daemonEndpoints;
+            try
+            {
+                daemonEndpoints = await Task.Run(() => _daemonEnumerator() ?? Array.Empty<AntigravityEndpoint>(), ct)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                daemonEndpoints = Array.Empty<AntigravityEndpoint>();
+            }
+
+            foreach (var ep in daemonEndpoints)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    if (await _portProber(ep.Port, ep.CsrfToken, ct).ConfigureAwait(false))
+                    {
+                        return new AntigravityDiscoveryResult(ep);
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Probe failed; try next candidate or fall back to command-line discovery.
+                }
+            }
+        }
+
         var discovery = await Task.Run(() =>
         {
             IReadOnlyList<(int Pid, string CommandLine)> processes;
@@ -275,6 +339,62 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
             {
                 process.Dispose();
             }
+        }
+
+        return results;
+    }
+
+    private static IReadOnlyList<AntigravityEndpoint> EnumerateDaemonFiles()
+    {
+        var results = new List<AntigravityEndpoint>();
+        var alivePids = new HashSet<int>();
+        try
+        {
+            foreach (var p in Process.GetProcessesByName("language_server"))
+            {
+                try { alivePids.Add(p.Id); }
+                finally { p.Dispose(); }
+            }
+        }
+        catch
+        {
+            return results;
+        }
+
+        if (alivePids.Count == 0) return results;
+
+        var daemonDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".gemini", "antigravity", "daemon");
+
+        if (!Directory.Exists(daemonDir)) return results;
+
+        try
+        {
+            var files = new DirectoryInfo(daemonDir)
+                .GetFiles("hub_*.json")
+                .OrderByDescending(f => f.LastWriteTimeUtc);
+
+            foreach (var file in files)
+            {
+                try
+                {
+                    var content = File.ReadAllText(file.FullName, Encoding.UTF8);
+                    var endpoint = ParseDaemonJson(content);
+                    if (endpoint is not null && alivePids.Contains(endpoint.ProcessId))
+                    {
+                        results.Add(endpoint);
+                    }
+                }
+                catch
+                {
+                    // Ignore unreadable or transient daemon files.
+                }
+            }
+        }
+        catch
+        {
+            // Ignore directory enumeration failures.
         }
 
         return results;

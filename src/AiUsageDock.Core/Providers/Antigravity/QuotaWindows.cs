@@ -53,6 +53,16 @@ public static class QuotaWindows
             return new QuotaWindowPair(null, null);
         }
 
+        return FromGroup(group);
+    }
+
+    public static QuotaWindowPair FromGroup(QuotaGroupSummary? group)
+    {
+        if (group is null)
+        {
+            return new QuotaWindowPair(null, null);
+        }
+
         var session = group.Buckets.FirstOrDefault(b => string.Equals(b.Window, "5h", StringComparison.OrdinalIgnoreCase));
         var weekly = group.Buckets.FirstOrDefault(b => string.Equals(b.Window, "weekly", StringComparison.OrdinalIgnoreCase));
         return new QuotaWindowPair(session, weekly);

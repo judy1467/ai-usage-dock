@@ -29,6 +29,7 @@ public partial class FlyoutWindow : Window
     private readonly Func<string, bool> _onTogglePin;
     private readonly Func<IReadOnlyList<string>> _getPinned;
     private readonly Func<IReadOnlyList<BalanceHistoryPoint>> _getHistory;
+    private readonly Func<string> _getPreferredCurrency;
     private DateTimeOffset _shownAtUtc;
     private bool _closing;
     private bool _everActivated;
@@ -40,7 +41,8 @@ public partial class FlyoutWindow : Window
         Action onOpenSettings,
         Func<string, bool> onTogglePin,
         Func<IReadOnlyList<string>> getPinned,
-        Func<IReadOnlyList<BalanceHistoryPoint>> getHistory)
+        Func<IReadOnlyList<BalanceHistoryPoint>> getHistory,
+        Func<string>? getPreferredCurrency = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _onRefresh = onRefresh ?? throw new ArgumentNullException(nameof(onRefresh));
@@ -48,6 +50,7 @@ public partial class FlyoutWindow : Window
         _onTogglePin = onTogglePin ?? throw new ArgumentNullException(nameof(onTogglePin));
         _getPinned = getPinned ?? throw new ArgumentNullException(nameof(getPinned));
         _getHistory = getHistory ?? throw new ArgumentNullException(nameof(getHistory));
+        _getPreferredCurrency = getPreferredCurrency ?? (() => "USD");
 
         InitializeComponent();
 
@@ -89,9 +92,11 @@ public partial class FlyoutWindow : Window
         DeepSeekBadgeText.Text = deepSeekHealth == ProviderHealth.Ok ? "사용 가능" : HealthText(deepSeekHealth);
         DeepSeekBadgeText.Foreground = HealthBrush(deepSeekHealth);
 
+        string? activeCurrency = null;
         if (deepSeek is not null && deepSeek.Balances.Count > 0)
         {
-            var primary = deepSeek.Primary;
+            var primary = deepSeek.GetByCurrency(_getPreferredCurrency());
+            activeCurrency = primary.Currency;
             DeepSeekBalanceText.Text = primary.FormatTotal();
             DeepSeekDetailText.Text = $"충전 {primary.Symbol}{primary.ToppedUp:F2} · 보너스 {primary.Symbol}{primary.Granted:F2} · {primary.Currency}";
             DeepSeekSpendText.Text = deepSeek.TodaySpendEstimate is { } spend
@@ -118,11 +123,14 @@ public partial class FlyoutWindow : Window
             _ => "연결 오류",
         };
 
-        DrawSparkline(_getHistory());
+        DrawSparkline(_getHistory(), activeCurrency ?? _getPreferredCurrency());
 
         ModelsPanel.Children.Clear();
 
-        if (antigravity is null || antigravity.FamilyGroups.Count == 0)
+        var quotaGroups = antigravity?.QuotaGroups;
+        var hasUnifiedGroups = quotaGroups is { Count: > 0 };
+
+        if (antigravity is null || (!hasUnifiedGroups && antigravity.FamilyGroups.Count == 0))
         {
             ModelsPanel.Children.Add(new TextBlock
             {
@@ -131,6 +139,15 @@ public partial class FlyoutWindow : Window
                 FontSize = 12,
                 Margin = new Thickness(0, 6, 0, 6)
             });
+        }
+        else if (hasUnifiedGroups)
+        {
+            var pinned = new HashSet<string>(_getPinned() ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+
+            foreach (var group in quotaGroups!)
+            {
+                ModelsPanel.Children.Add(BuildQuotaGroupRow(group, pinned.Contains(group.DisplayName)));
+            }
         }
         else
         {
@@ -145,19 +162,37 @@ public partial class FlyoutWindow : Window
         var pinnedCount = _getPinned()?.Count ?? 0;
         SummaryText.Text = antigravity is null
             ? "수집된 데이터가 없습니다."
-            : $"모델 {antigravity.Models.Count}개 · 쿼터 그룹 {antigravity.PoolCount}개 · 고정 {pinnedCount}/3 · 5시간/주간 리셋";
+            : hasUnifiedGroups
+                ? $"쿼터 그룹 {quotaGroups!.Count}개 · 모델 {antigravity.Models.Count}개 · 5시간/주간 리셋"
+                : $"모델 {antigravity.Models.Count}개 · 쿼터 그룹 {antigravity.PoolCount}개 · 고정 {pinnedCount}/3 · 5시간/주간 리셋";
 
         FooterText.Text = antigravity is null
             ? "Esc 닫기 · 행 클릭: 핀 고정"
             : $"마지막 갱신 {antigravity.FetchedAt.ToLocalTime():HH:mm:ss} · 자동 30초/5분 · v1.0";
     }
 
+    private FrameworkElement BuildQuotaGroupRow(QuotaGroupSummary group, bool isPinned)
+    {
+        var windows = QuotaWindows.FromGroup(group);
+        return BuildQuotaRow(group.DisplayName, group.DisplayName, windows, null, null, isPinned);
+    }
+
     private FrameworkElement BuildGroupRow(ModelQuotaGroup group, bool isPinned, AntigravitySnapshot snapshot)
     {
         var windows = QuotaWindows.Resolve(snapshot, group.Family);
-        var sessionFraction = windows.Session?.RemainingFraction;
-        var weeklyFraction = windows.Weekly?.RemainingFraction;
-        var effective = windows.Effective ?? group.RemainingFraction;
+        var fallbackReset = group.Models.Count > 0 ? group.Models[0].ResetAt : null;
+        return BuildQuotaRow(group.DisplayName, group.Family, windows, group.RemainingFraction, fallbackReset, isPinned);
+    }
+
+    private FrameworkElement BuildQuotaRow(
+        string displayName,
+        string pinKey,
+        QuotaWindowPair windows,
+        double? fallbackFraction,
+        DateTimeOffset? fallbackResetAt,
+        bool isPinned)
+    {
+        var effective = windows.Effective ?? fallbackFraction;
         var percent = effective is double value ? value * 100.0 : 0.0;
         var hasValue = effective.HasValue;
         var accent = !hasValue ? Muted : percent > 40 ? Good : percent > 15 ? Warn : Bad;
@@ -166,8 +201,8 @@ public partial class FlyoutWindow : Window
         {
             Background = Brushes.Transparent,
             CornerRadius = new CornerRadius(4),
-            Padding = new Thickness(4, 1, 4, 1),
-            Margin = new Thickness(-4, 0, -4, 4),
+            Padding = new Thickness(4, 3, 4, 3),
+            Margin = new Thickness(-4, 0, -4, 6),
             Cursor = Cursors.Hand,
             ToolTip = isPinned ? "클릭하여 작업표시줄에서 해제" : "클릭하여 작업표시줄에 고정",
         };
@@ -182,7 +217,7 @@ public partial class FlyoutWindow : Window
 
         var name = new TextBlock
         {
-            Text = group.DisplayName,
+            Text = displayName,
             FontSize = 12.5,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -255,9 +290,9 @@ public partial class FlyoutWindow : Window
             resetParts.Add($"주간 {weekly.FormatResetTime(now)}");
         }
 
-        if (resetParts.Count == 0 && group.Models.Count > 0)
+        if (resetParts.Count == 0 && fallbackResetAt is not null)
         {
-            resetParts.Add(group.Models[0].FormatResetTime(now));
+            resetParts.Add(new ModelQuota("", "", "", null, fallbackResetAt).FormatResetTime(now));
         }
 
         var reset = new TextBlock
@@ -278,7 +313,7 @@ public partial class FlyoutWindow : Window
         row.MouseLeftButtonUp += (_, e) =>
         {
             e.Handled = true;
-            var applied = _onTogglePin(group.Family);
+            var applied = _onTogglePin(pinKey);
             if (!applied)
             {
                 ShowHint("독에는 최대 3개까지 고정할 수 있습니다. 하나를 해제한 뒤 다시 시도하세요.");
@@ -338,18 +373,23 @@ public partial class FlyoutWindow : Window
         }
     }
 
-    private void DrawSparkline(IReadOnlyList<BalanceHistoryPoint>? history)
+    private void DrawSparkline(IReadOnlyList<BalanceHistoryPoint>? history, string? currency)
     {
         SparkCanvas.Children.Clear();
 
-        if (history is null || history.Count(p => p is not null) < 2)
+        if (history is null)
         {
             SparkCanvas.Visibility = Visibility.Collapsed;
             return;
         }
 
-        var points = history
-            .Where(p => p is not null)
+        var filtered = history.Where(p => p is not null);
+        if (!string.IsNullOrWhiteSpace(currency))
+        {
+            filtered = filtered.Where(p => string.Equals(p.Currency, currency, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var points = filtered
             .OrderBy(p => p.Timestamp)
             .TakeLast(80)
             .ToList();

@@ -11,18 +11,18 @@ Windows 10 / 11 작업표시줄에 붙어서 **딥시크(DeepSeek) API 잔액**�
 ## 주요 기능
 
 ### 🧩 작업표시줄 오버레이 독 (Taskbar Overlay Dock)
-- 작업표시줄 **위**(트레이 왼쪽)에 겹쳐 배치되는 슬림 오버레이 독 (폭 428 DIP, 높이는 작업표시줄에 맞춤).
+- 작업표시줄 **위**(트레이 왼쪽)에 겹쳐 배치되는 슬림 오버레이 독 (그룹 수에 따라 폭 330~428 DIP 자동 조정, 높이는 작업표시줄에 맞춤).
   작업표시줄의 **소유 창(owned window)** 으로 묶어, 작업표시줄을 클릭해도 z-순서 경쟁 없이 항상 위에 표시됩니다(깜빡임 없음).
-- **딥시크 API 잔액**과 **안티그래비티 상위 3개 모델 패밀리의 `5시간/주간` 잔여율**(예: `100% / 82%`)을 실시간으로 표시합니다.
+- **딥시크 API 잔액**과 **안티그래비티 통합 쿼터 그룹(`Gemini Models`, `Claude & GPT` 등)의 `5시간/주간` 잔여율**(예: `96% / 98%`)을 실시간으로 표시합니다.
 - 작업표시줄 자동 숨김(Auto-hide) 상태에서도 위치를 추적해 동작합니다.
 
 ### 📊 상세 플라이아웃 패널 (Detailed Flyout)
 독을 좌클릭하면 열리는 상세 패널에서 다음 정보를 제공합니다:
-- **잔액 분해** — 총 잔액(`total_balance`), 충전 잔액(`topped_up_balance`), 크레딧(`granted_balance`) 구분 표시.
+- **잔액 분해** — 선택 통화(`USD`/`CNY`) 기준 총 잔액(`total_balance`), 충전 잔액(`topped_up_balance`), 크레딧(`granted_balance`) 구분 표시.
 - **오늘 사용(추정)** — 로컬 시계열 스냅샷 차분 기반 일일 사용량 추정치.
-- **7일 스파크라인** — 최근 7일간 잔액 추이 시각화.
-- **안티그래비티 전체 모델(13종)** — 행마다 `5시간/주간` 잔여율과 두 창의 리셋 시각을 표시합니다.
-- **모델 패밀리 고정(핀)** — 행을 클릭해 최대 **3개 모델 패밀리**를 독에 고정합니다. 고정된 행에는 파란 `고정` 칩이 표시됩니다.
+- **7일 스파크라인** — 최근 7일간 선택 통화 기준 잔액 추이 시각화.
+- **안티그래비티 통합 쿼터 그룹** — 안티그래비티 사용량 탭과 동일하게 `Gemini Models`, `Claude and GPT models` 등 통합 그룹별 `5시간/주간` 잔여율과 리셋 시각을 표시합니다(구버전 폴백 지원).
+- **그룹 고정(핀)** — 행을 클릭해 최대 **3개 그룹**을 독에 고정합니다. 고정된 행에는 파란 `고정` 칩이 표시됩니다.
 
 ### 🚦 4단계 상태 표시 (Health Indicator)
 | 상태 | 표시 | 의미 |
@@ -77,7 +77,7 @@ cd ai-usage-dock
 # 2) Release 빌드 (경고 0, 오류 0)
 dotnet build AiUsageDock.slnx -c Release
 
-# 3) 단위 테스트 실행 (24/24 통과)
+# 3) 단위 테스트 실행 (37/37 통과)
 dotnet test AiUsageDock.slnx -c Release
 
 # 4) 앱 실행
@@ -128,9 +128,8 @@ dotnet publish src\AiUsageDock.App -c Release -r win-x64 --self-contained true -
 
 ### 안티그래비티 연동 원리 (로컬 RPC 자동 탐색)
 안티그래비티 데스크톱 앱이 실행 중이면 위젯이 자동으로 연결합니다:
-1. 실행 중인 `language_server_windows_x64.exe` 프로세스의 커맨드라인에서 `--csrf_token` 인자를 추출합니다(콘솔 창 깜빡임 없이 Win32 `NtQueryInformationProcess`로 직접 조회).
-2. 해당 프로세스가 리슨 중인 `127.0.0.1` 동적 포트들에 `POST https://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/GetUserStatus`를 호출해 응답 포트를 캐싱합니다.
-3. 응답의 `cascadeModelConfigData.clientModelConfigs`에서 모델별 `remainingFraction`과 `resetTime`을 파싱해 표시합니다.
+1. 실행 중인 `language_server.exe` 프로세스의 PID와 `%USERPROFILE%\.gemini\antigravity\daemon\hub_*.json` 파일을 대조해 `httpsPort`와 `csrfToken`을 우선 탐색합니다(구버전 호환을 위해 Win32 `NtQueryInformationProcess` 커맨드라인 `--csrf_token` 추출도 폴백으로 지원).
+2. `POST https://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/GetUserStatus`와 `RetrieveUserQuotaSummary`를 호출해 플랜 정보 및 통합 쿼터 그룹(`5h` / `weekly` 잔여율과 리셋 시각)을 파싱해 표시합니다.
 
 ---
 
@@ -147,7 +146,7 @@ dotnet publish src\AiUsageDock.App -c Release -r win-x64 --self-contained true -
 | [`REVIEW.md`](REVIEW.md) | 구현 검증 리포트 — 발견·수정한 결함 및 검증 결과 |
 | [`src/AiUsageDock.Core`](src/AiUsageDock.Core) | 핵심 도메인 모델, 딥시크/안티그래비티 어댑터, 모델 패밀리 그룹핑, DPAPI/캐시/히스토리 저장소, 폴링 스케줄러 |
 | [`src/AiUsageDock.App`](src/AiUsageDock.App) | WPF 애플리케이션 — 작업표시줄 독(`MainWindow`), 상세 플라이아웃(`FlyoutWindow`), 설정(`SettingsWindow`), 트레이(`TrayIconHost`), Win32 Interop |
-| [`tests/AiUsageDock.Core.Tests`](tests/AiUsageDock.Core.Tests) | xUnit 단위 테스트 (파서, 그룹핑, HTTP 스텁, 독 레이아웃 수식, 캐시/DPAPI 저장소 등 20개) |
+| [`tests/AiUsageDock.Core.Tests`](tests/AiUsageDock.Core.Tests) | xUnit 단위 테스트 (파서, 그룹핑, 데몬 탐색, HTTP 스텁, 독 레이아웃 수식, 캐시/히스토리 저장소 등 37개) |
 | [`tools/probe.ps1`](tools/probe.ps1) | 두 데이터 소스(DeepSeek / Antigravity)를 독립적으로 호출·진단하는 PowerShell 스크립트 |
 | [`tools/make_mocks.py`](tools/make_mocks.py) | `assets/` 내 아키텍처 다이어그램 및 UI 목업 이미지를 생성하는 Python 스크립트 |
 | [`assets/`](assets) | 실행 검증 스크린샷 및 아키텍처 다이어그램 |
