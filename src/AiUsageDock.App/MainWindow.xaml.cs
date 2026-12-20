@@ -47,6 +47,9 @@ public partial class MainWindow : Window
     private bool _balanceAlertArmed = true;
     private int _refreshingDeepSeek;
     private int _refreshingAntigravity;
+    private int _dsConsecutiveFailures;
+    private bool _isDockHovered;
+    private bool _hasErrorBorder;
     private readonly System.Collections.Generic.HashSet<string> _alertedFamilies = new(StringComparer.OrdinalIgnoreCase);
 
     public MainWindow()
@@ -124,6 +127,7 @@ public partial class MainWindow : Window
     {
         _agTimer.Interval = AntigravityPollInterval;
         _dsTimer.Interval = DeepSeekPollInterval;
+        Opacity = Math.Clamp(_settings.Dock?.Opacity ?? 0.96, 0.4, 1.0);
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -165,10 +169,17 @@ public partial class MainWindow : Window
         var cached = _cacheStore.Load();
         if (cached.DeepSeek is { } deepSeek)
         {
+            var selected = deepSeek.GetByCurrency(PreferredCurrency);
+            var spend = DeepSeekAdapter.CalculateTodaySpend(
+                _historyStore.LoadRecent(DateTimeOffset.UtcNow.AddDays(-7)),
+                DateTimeOffset.Now,
+                selected.Currency);
+            var withSpend = deepSeek with { TodaySpendEstimate = spend };
+
             _store.Apply(
                 DeepSeekAdapter.ProviderId,
                 new ProviderResult(
-                    new ProviderSnapshot(DeepSeekAdapter.ProviderId, deepSeek, null, deepSeek.FetchedAt),
+                    new ProviderSnapshot(DeepSeekAdapter.ProviderId, withSpend, null, withSpend.FetchedAt),
                     ProviderHealth.Stale));
         }
 

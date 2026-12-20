@@ -257,7 +257,7 @@ public sealed class AntigravityAdapter : IUsageProvider
     {
         try
         {
-            var uri = $"https://127.0.0.1:{endpoint.Port}{QuotaSummaryPath}";
+            var uri = $"{endpoint.BaseUrl}{QuotaSummaryPath}";
 
             using var request = new HttpRequestMessage(HttpMethod.Post, uri);
             request.Headers.TryAddWithoutValidation("x-codeium-csrf-token", endpoint.CsrfToken ?? string.Empty);
@@ -374,7 +374,7 @@ public sealed class AntigravityAdapter : IUsageProvider
     {
         try
         {
-            var uri = $"https://127.0.0.1:{endpoint.Port}{ServicePath}";
+            var uri = $"{endpoint.BaseUrl}{ServicePath}";
 
             using var request = new HttpRequestMessage(HttpMethod.Post, uri);
             request.Headers.TryAddWithoutValidation("x-codeium-csrf-token", endpoint.CsrfToken ?? string.Empty);

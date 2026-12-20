@@ -22,7 +22,6 @@ public sealed record AlertSettings(decimal LowBalance = 2.0m, double LowQuota = 
 public sealed record AppSettings(
     int Schema = 1,
     PollSettings? PollSeconds = null,
-    IReadOnlyList<string>? Pinned = null,
     string Currency = "USD",
     DockSettings? Dock = null,
     bool StartWithWindows = false,
@@ -31,7 +30,6 @@ public sealed record AppSettings(
     public static AppSettings CreateDefault() => new(
         Schema: 1,
         PollSeconds: new PollSettings(),
-        Pinned: new[] { "Gemini Models", "Claude and GPT models" },
         Currency: "USD",
         Dock: new DockSettings(),
         StartWithWindows: false,

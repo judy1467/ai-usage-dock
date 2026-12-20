@@ -97,13 +97,19 @@ function Invoke-AntigravityRpc {
         [string]$Csrf,
         [string]$Path,
         [string]$Body,
+        [string]$Scheme = 'https',
         [int]$TimeoutSec = 3
     )
 
-    $uri = "https://127.0.0.1:$Port$Path"
+    $uri = "${Scheme}://127.0.0.1:$Port$Path"
     $headers = @{ 'x-codeium-csrf-token' = $Csrf; 'Connect-Protocol-Version' = '1' }
 
     try {
+        if ($Scheme -eq 'http') {
+            return Invoke-RestMethod -Uri $uri -Method Post -TimeoutSec $TimeoutSec `
+                -ContentType 'application/json' -Headers $headers -Body $Body
+        }
+
         if ($PSVersionTable.PSVersion.Major -ge 6) {
             return Invoke-RestMethod -Uri $uri -Method Post -SkipCertificateCheck -TimeoutSec $TimeoutSec `
                 -ContentType 'application/json' -Headers $headers -Body $Body
@@ -122,11 +128,12 @@ function Invoke-AntigravityStatus {
     param(
         [int]$Port,
         [string]$Csrf,
+        [string]$Scheme = 'https',
         [int]$TimeoutSec = 3
     )
 
     $body = '{"metadata":{"ideName":"antigravity","extensionName":"antigravity","ideVersion":"unknown","locale":"en"}}'
-    $r = Invoke-AntigravityRpc -Port $Port -Csrf $Csrf `
+    $r = Invoke-AntigravityRpc -Port $Port -Csrf $Csrf -Scheme $Scheme `
         -Path '/exa.language_server_pb.LanguageServerService/GetUserStatus' `
         -Body $body -TimeoutSec $TimeoutSec
     if ($r -and $null -ne $r.userStatus) { return $r }
@@ -146,15 +153,26 @@ function Get-AntigravityEndpoint {
         foreach ($f in $daemonFiles) {
             try {
                 $d = Get-Content $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-                if ([int]$d.pid -eq [int]$proc.ProcessId -and $d.httpsPort -and $d.csrfToken) {
-                    $r = Invoke-AntigravityStatus -Port ([int]$d.httpsPort) -Csrf ([string]$d.csrfToken) -TimeoutSec 3
-                    if ($r -and $null -ne $r.userStatus) {
-                        return [pscustomobject]@{
-                            Port = [int]$d.httpsPort
-                            Csrf = [string]$d.csrfToken
-                            Pid = [int]$proc.ProcessId
-                            Source = "daemon/$($f.Name)"
-                            Response = $r
+                if ([int]$d.pid -eq [int]$proc.ProcessId -and $d.csrfToken) {
+                    $daemonTargets = @()
+                    if ($d.httpsPort -and [int]$d.httpsPort -gt 0) {
+                        $daemonTargets += [pscustomobject]@{ Scheme = 'https'; Port = [int]$d.httpsPort }
+                    }
+                    if ($d.httpPort -and [int]$d.httpPort -gt 0) {
+                        $daemonTargets += [pscustomobject]@{ Scheme = 'http'; Port = [int]$d.httpPort }
+                    }
+
+                    foreach ($t in $daemonTargets) {
+                        $r = Invoke-AntigravityStatus -Port $t.Port -Csrf ([string]$d.csrfToken) -Scheme $t.Scheme -TimeoutSec 3
+                        if ($r -and $null -ne $r.userStatus) {
+                            return [pscustomobject]@{
+                                Scheme = $t.Scheme
+                                Port = $t.Port
+                                Csrf = [string]$d.csrfToken
+                                Pid = [int]$proc.ProcessId
+                                Source = "daemon/$($f.Name)"
+                                Response = $r
+                            }
                         }
                     }
                 }
@@ -199,21 +217,26 @@ function Get-AntigravityEndpoint {
     }
 
     $port = $null
+    $scheme = 'https'
     $response = $null
     foreach ($p in $uniquePorts) {
-        $r = Invoke-AntigravityStatus -Port $p -Csrf $csrf -TimeoutSec 3
-        if ($r -and $null -ne $r.userStatus) {
-            $port = $p
-            $response = $r
-            break
+        foreach ($s in @('https', 'http')) {
+            $r = Invoke-AntigravityStatus -Port $p -Csrf $csrf -Scheme $s -TimeoutSec 3
+            if ($r -and $null -ne $r.userStatus) {
+                $port = $p
+                $scheme = $s
+                $response = $r
+                break
+            }
         }
+        if ($port) { break }
     }
 
     if (-not $port) {
         throw "안티그래비티 로컬 포트를 찾지 못했습니다. 후보: $($uniquePorts -join ', ')"
     }
 
-    [pscustomobject]@{ Port = $port; Csrf = $csrf; Pid = $proc.ProcessId; Source = 'cmdline'; Response = $response }
+    [pscustomobject]@{ Scheme = $scheme; Port = $port; Csrf = $csrf; Pid = $proc.ProcessId; Source = 'cmdline'; Response = $response }
 }
 
 function Test-Antigravity {
@@ -222,7 +245,7 @@ function Test-Antigravity {
     try { $ep = Get-AntigravityEndpoint }
     catch { Write-Host "  FAIL: $($_.Exception.Message)" -ForegroundColor Red; $script:fail++; return }
 
-    Write-Host "  pid=$($ep.Pid)  port=$($ep.Port)  source=$($ep.Source)  csrf=$(Mask $ep.Csrf)"
+    Write-Host "  pid=$($ep.Pid)  endpoint=$($ep.Scheme)://127.0.0.1:$($ep.Port)  source=$($ep.Source)  csrf=$(Mask $ep.Csrf)"
 
     $r = $ep.Response
     if (-not $r -or $null -eq $r.userStatus) {
@@ -236,7 +259,7 @@ function Test-Antigravity {
     Write-Host "  plan : $plan"
     Write-Host "  tier : $($us.userTier.id)"
 
-    $summary = Invoke-AntigravityRpc -Port $ep.Port -Csrf $ep.Csrf `
+    $summary = Invoke-AntigravityRpc -Port $ep.Port -Csrf $ep.Csrf -Scheme $ep.Scheme `
         -Path '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary' `
         -Body '{}' -TimeoutSec 3
 

@@ -32,7 +32,15 @@ namespace AiUsageDock.Core.Abstractions
     /// <summary>
     /// A discovered Antigravity language-server endpoint.
     /// </summary>
-    public sealed record AntigravityEndpoint(int ProcessId, int Port, string CsrfToken);
+    public sealed record AntigravityEndpoint(
+        int ProcessId,
+        int Port,
+        string CsrfToken,
+        string Scheme = "https")
+    {
+        public string BaseUrl =>
+            $"{(string.Equals(Scheme, "http", StringComparison.OrdinalIgnoreCase) ? "http" : "https")}://127.0.0.1:{Port}";
+    }
 
     /// <summary>
     /// Result of attempting to discover a running Antigravity language server.

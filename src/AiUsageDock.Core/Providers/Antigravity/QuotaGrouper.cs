@@ -9,13 +9,13 @@ namespace AiUsageDock.Core.Providers.Antigravity
     public static class QuotaGrouper
     {
         private static readonly Regex TrailingTierIdRegex =
-            new Regex("-(low|medium|high)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            new Regex("-(low|medium|high|xhigh)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex TrailingTierLabelRegex =
-            new Regex(@"\s*\((Low|Medium|High)\)\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            new Regex(@"\s*\((Low|Medium|High|XHigh)\)\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex TierSuffixRegex =
-            new Regex(@"(?:-(low|medium|high)|\((low|medium|high)\))\s*$",
+            new Regex(@"(?:-(low|medium|high|xhigh)|\((low|medium|high|xhigh)\))\s*$",
                 RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex WhitespaceRegex =
@@ -113,10 +113,11 @@ namespace AiUsageDock.Core.Providers.Antigravity
             var tier = ExtractTier(model?.ModelId) ?? ExtractTier(model?.Label);
             return tier switch
             {
-                "high" => 0,
-                "medium" => 1,
-                "low" => 2,
-                _ => 3
+                "xhigh" => 0,
+                "high" => 1,
+                "medium" => 2,
+                "low" => 3,
+                _ => 4
             };
         }
 

@@ -5,8 +5,10 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using AiUsageDock.App.Interop;
 using AiUsageDock.Core.Models;
 using AiUsageDock.Core.Providers.Antigravity;
 using AiUsageDock.Core.Scheduling;
@@ -15,40 +17,64 @@ namespace AiUsageDock.App;
 
 public partial class FlyoutWindow : Window
 {
-    private static readonly SolidColorBrush Good = new(Color.FromRgb(0x3F, 0xB9, 0x50));
-    private static readonly SolidColorBrush Warn = new(Color.FromRgb(0xD2, 0x99, 0x22));
-    private static readonly SolidColorBrush Bad = new(Color.FromRgb(0xF8, 0x51, 0x49));
-    private static readonly SolidColorBrush Muted = new(Color.FromRgb(0x8B, 0x94, 0x9E));
-    private static readonly SolidColorBrush Track = new(Color.FromArgb(0x33, 0x8B, 0x94, 0x9E));
+    private static readonly SolidColorBrush Good = Freeze(new(Color.FromRgb(0x3F, 0xB9, 0x50)));
+    private static readonly SolidColorBrush Warn = Freeze(new(Color.FromRgb(0xE3, 0xA0, 0x28)));
+    private static readonly SolidColorBrush Bad = Freeze(new(Color.FromRgb(0xF8, 0x51, 0x49)));
+    private static readonly SolidColorBrush Muted = Freeze(new(Color.FromRgb(0x7F, 0x8C, 0xA3)));
+    private static readonly SolidColorBrush TextPrimary = Freeze(new(Color.FromRgb(0xF0, 0xF4, 0xFA)));
+    private static readonly SolidColorBrush Track = Freeze(new(Color.FromRgb(0x27, 0x2E, 0x3E)));
 
-    private const string DefaultHint = "값: 5시간/주간 · 행 클릭: 고정/해제 (최대 3개)";
+    private static readonly SolidColorBrush CardBg = Freeze(new(Color.FromRgb(0x1A, 0x1F, 0x2B)));
+    private static readonly SolidColorBrush CardBorder = Freeze(new(Color.FromRgb(0x27, 0x2F, 0x40)));
+    private static readonly SolidColorBrush CardHoverBg = Freeze(new(Color.FromRgb(0x1F, 0x25, 0x34)));
+    private static readonly SolidColorBrush CardHoverBorder = Freeze(new(Color.FromRgb(0x34, 0x3F, 0x57)));
+
+    private static readonly SolidColorBrush GoodPillBg = Freeze(new(Color.FromRgb(0x13, 0x2A, 0x1E)));
+    private static readonly SolidColorBrush GoodPillBorder = Freeze(new(Color.FromRgb(0x1F, 0x4A, 0x32)));
+    private static readonly SolidColorBrush WarnPillBg = Freeze(new(Color.FromRgb(0x2C, 0x22, 0x11)));
+    private static readonly SolidColorBrush WarnPillBorder = Freeze(new(Color.FromRgb(0x54, 0x3E, 0x1B)));
+    private static readonly SolidColorBrush BadPillBg = Freeze(new(Color.FromRgb(0x2E, 0x17, 0x1B)));
+    private static readonly SolidColorBrush BadPillBorder = Freeze(new(Color.FromRgb(0x5C, 0x27, 0x2D)));
+
+    private static readonly LinearGradientBrush SparkAreaFill = FreezeGradient(new LinearGradientBrush(
+        Color.FromArgb(0x4D, 0x6E, 0x8C, 0xFF),
+        Color.FromArgb(0x04, 0x6E, 0x8C, 0xFF),
+        90.0));
+    private static readonly SolidColorBrush SparkLineStroke = Freeze(new(Color.FromRgb(0x88, 0xA4, 0xFF)));
+    private static readonly SolidColorBrush SparkDotHalo = Freeze(new(Color.FromArgb(0x44, 0x88, 0xA4, 0xFF)));
+    private static readonly SolidColorBrush SparkDotCore = Freeze(new(Color.FromRgb(0xD8, 0xE3, 0xFF)));
 
     private readonly UsageStore _store;
     private readonly Func<Task> _onRefresh;
     private readonly Action _onOpenSettings;
-    private readonly Func<string, bool> _onTogglePin;
-    private readonly Func<IReadOnlyList<string>> _getPinned;
     private readonly Func<IReadOnlyList<BalanceHistoryPoint>> _getHistory;
     private readonly Func<string> _getPreferredCurrency;
-    private DateTimeOffset _shownAtUtc;
+    private readonly DateTimeOffset _shownAtUtc;
     private bool _closing;
     private bool _everActivated;
-    private DispatcherTimer? _hintTimer;
+
+    private static SolidColorBrush Freeze(SolidColorBrush brush)
+    {
+        brush.Freeze();
+        return brush;
+    }
+
+    private static LinearGradientBrush FreezeGradient(LinearGradientBrush brush)
+    {
+        brush.Freeze();
+        return brush;
+    }
 
     public FlyoutWindow(
         UsageStore store,
         Func<Task> onRefresh,
         Action onOpenSettings,
-        Func<string, bool> onTogglePin,
-        Func<IReadOnlyList<string>> getPinned,
         Func<IReadOnlyList<BalanceHistoryPoint>> getHistory,
         Func<string>? getPreferredCurrency = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _onRefresh = onRefresh ?? throw new ArgumentNullException(nameof(onRefresh));
         _onOpenSettings = onOpenSettings ?? throw new ArgumentNullException(nameof(onOpenSettings));
-        _onTogglePin = onTogglePin ?? throw new ArgumentNullException(nameof(onTogglePin));
-        _getPinned = getPinned ?? throw new ArgumentNullException(nameof(getPinned));
         _getHistory = getHistory ?? throw new ArgumentNullException(nameof(getHistory));
         _getPreferredCurrency = getPreferredCurrency ?? (() => "USD");
 
@@ -58,11 +84,7 @@ public partial class FlyoutWindow : Window
         // immediately, which previously closed the panel as soon as it opened.
         _shownAtUtc = DateTimeOffset.UtcNow;
 
-        Loaded += (_, _) =>
-        {
-            Activate();
-        };
-
+        Loaded += (_, _) => Activate();
         Activated += (_, _) => _everActivated = true;
 
         Deactivated += (_, _) =>
@@ -72,13 +94,19 @@ public partial class FlyoutWindow : Window
             if (_everActivated && (DateTimeOffset.UtcNow - _shownAtUtc).TotalMilliseconds > 250)
             {
                 // Closing directly inside WM_ACTIVATE throws (Window.VerifyNotClosing).
-                Dispatcher.BeginInvoke(new Action(SafeClose), System.Windows.Threading.DispatcherPriority.Background);
+                Dispatcher.BeginInvoke(new Action(SafeClose), DispatcherPriority.Background);
             }
         };
 
         PreviewKeyDown += OnPreviewKeyDown;
 
         RenderSnapshot();
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        NativeMethods.ApplyRoundedDarkChrome(new WindowInteropHelper(this).Handle);
     }
 
     public void RenderSnapshot()
@@ -89,8 +117,13 @@ public partial class FlyoutWindow : Window
         var antigravityResult = _store.AntigravityResult;
 
         var deepSeekHealth = deepSeekResult?.Health ?? ProviderHealth.Ok;
+        var dsForeground = HealthBrush(deepSeekHealth);
         DeepSeekBadgeText.Text = deepSeekHealth == ProviderHealth.Ok ? "사용 가능" : HealthText(deepSeekHealth);
-        DeepSeekBadgeText.Foreground = HealthBrush(deepSeekHealth);
+        DeepSeekBadgeText.Foreground = dsForeground;
+        DeepSeekBadgeDot.Fill = dsForeground;
+        var (pillBg, pillBorder) = HealthPillBrushes(deepSeekHealth);
+        DeepSeekBadgeBorder.Background = pillBg;
+        DeepSeekBadgeBorder.BorderBrush = pillBorder;
 
         string? activeCurrency = null;
         if (deepSeek is not null && deepSeek.Balances.Count > 0)
@@ -115,7 +148,7 @@ public partial class FlyoutWindow : Window
         AgStatusDot.Fill = HealthBrush(agHealth);
         AgStatusText.Text = agHealth switch
         {
-            ProviderHealth.Ok => "앱 실행 중 · 30초 주기",
+            ProviderHealth.Ok => "실행 중 · 30초 주기",
             ProviderHealth.Stale => "지연 · 재시도 중",
             ProviderHealth.AppDown => "앱 꺼짐",
             ProviderHealth.AuthFailed => "토큰 오류",
@@ -132,65 +165,65 @@ public partial class FlyoutWindow : Window
 
         if (antigravity is null || (!hasUnifiedGroups && antigravity.FamilyGroups.Count == 0))
         {
-            ModelsPanel.Children.Add(new TextBlock
+            ModelsPanel.Children.Add(new Border
             {
-                Text = antigravityResult?.ErrorDetail ?? "모델 정보 없음",
-                Foreground = Muted,
-                FontSize = 12,
-                Margin = new Thickness(0, 6, 0, 6)
+                Background = CardBg,
+                BorderBrush = CardBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(7),
+                Padding = new Thickness(12, 10, 12, 10),
+                Child = new TextBlock
+                {
+                    Text = antigravityResult?.ErrorDetail ?? "모델 정보 없음",
+                    Foreground = Muted,
+                    FontSize = 12,
+                },
             });
         }
         else if (hasUnifiedGroups)
         {
-            var pinned = new HashSet<string>(_getPinned() ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
-
             foreach (var group in quotaGroups!)
             {
-                ModelsPanel.Children.Add(BuildQuotaGroupRow(group, pinned.Contains(group.DisplayName)));
+                ModelsPanel.Children.Add(BuildQuotaGroupRow(group));
             }
         }
         else
         {
-            var pinned = new HashSet<string>(_getPinned() ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
-
             foreach (var group in antigravity.FamilyGroups)
             {
-                ModelsPanel.Children.Add(BuildGroupRow(group, pinned.Contains(group.Family), antigravity));
+                ModelsPanel.Children.Add(BuildGroupRow(group, antigravity));
             }
         }
 
-        var pinnedCount = _getPinned()?.Count ?? 0;
         SummaryText.Text = antigravity is null
             ? "수집된 데이터가 없습니다."
             : hasUnifiedGroups
-                ? $"쿼터 그룹 {quotaGroups!.Count}개 · 모델 {antigravity.Models.Count}개 · 5시간/주간 리셋"
-                : $"모델 {antigravity.Models.Count}개 · 쿼터 그룹 {antigravity.PoolCount}개 · 고정 {pinnedCount}/3 · 5시간/주간 리셋";
+                ? $"쿼터 그룹 {quotaGroups!.Count}개 · 모델 {antigravity.Models.Count}개 · 5시간 / 주간"
+                : $"모델 {antigravity.Models.Count}개 · 쿼터 풀 {antigravity.PoolCount}개 · 5시간 / 주간";
 
         FooterText.Text = antigravity is null
-            ? "Esc 닫기 · 행 클릭: 핀 고정"
-            : $"마지막 갱신 {antigravity.FetchedAt.ToLocalTime():HH:mm:ss} · 자동 30초/5분 · v1.0";
+            ? "자동 30초/5분"
+            : $"최근 갱신 {antigravity.FetchedAt.ToLocalTime():HH:mm:ss} · 자동 30초/5분";
     }
 
-    private FrameworkElement BuildQuotaGroupRow(QuotaGroupSummary group, bool isPinned)
+    private FrameworkElement BuildQuotaGroupRow(QuotaGroupSummary group)
     {
         var windows = QuotaWindows.FromGroup(group);
-        return BuildQuotaRow(group.DisplayName, group.DisplayName, windows, null, null, isPinned);
+        return BuildQuotaRow(group.DisplayName, windows, null, null);
     }
 
-    private FrameworkElement BuildGroupRow(ModelQuotaGroup group, bool isPinned, AntigravitySnapshot snapshot)
+    private FrameworkElement BuildGroupRow(ModelQuotaGroup group, AntigravitySnapshot snapshot)
     {
         var windows = QuotaWindows.Resolve(snapshot, group.Family);
         var fallbackReset = group.Models.Count > 0 ? group.Models[0].ResetAt : null;
-        return BuildQuotaRow(group.DisplayName, group.Family, windows, group.RemainingFraction, fallbackReset, isPinned);
+        return BuildQuotaRow(group.DisplayName, windows, group.RemainingFraction, fallbackReset);
     }
 
     private FrameworkElement BuildQuotaRow(
         string displayName,
-        string pinKey,
         QuotaWindowPair windows,
         double? fallbackFraction,
-        DateTimeOffset? fallbackResetAt,
-        bool isPinned)
+        DateTimeOffset? fallbackResetAt)
     {
         var effective = windows.Effective ?? fallbackFraction;
         var percent = effective is double value ? value * 100.0 : 0.0;
@@ -199,12 +232,12 @@ public partial class FlyoutWindow : Window
 
         var row = new Border
         {
-            Background = Brushes.Transparent,
-            CornerRadius = new CornerRadius(4),
-            Padding = new Thickness(4, 3, 4, 3),
-            Margin = new Thickness(-4, 0, -4, 6),
-            Cursor = Cursors.Hand,
-            ToolTip = isPinned ? "클릭하여 작업표시줄에서 해제" : "클릭하여 작업표시줄에 고정",
+            Background = CardBg,
+            BorderBrush = CardBorder,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(7),
+            Padding = new Thickness(12, 9, 12, 9),
+            Margin = new Thickness(0, 0, 0, 7),
         };
 
         var panel = new StackPanel();
@@ -213,76 +246,55 @@ public partial class FlyoutWindow : Window
         var header = new Grid();
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var name = new TextBlock
         {
             Text = displayName,
-            FontSize = 12.5,
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = TextPrimary,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
-
-        Border? pinChip = null;
-        if (isPinned)
-        {
-            pinChip = new Border
-            {
-                Background = new SolidColorBrush(Color.FromRgb(0x1B, 0x2A, 0x3D)),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0x2F, 0x4A, 0x6B)),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(3),
-                Padding = new Thickness(5, 0, 5, 1),
-                Margin = new Thickness(7, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = "고정",
-                    FontSize = 9.5,
-                    Foreground = new SolidColorBrush(Color.FromRgb(0x58, 0xA6, 0xFF)),
-                },
-            };
-        }
 
         var percentText = new TextBlock
         {
             Text = windows.HasAny
                 ? QuotaWindows.FormatPair(windows)
                 : hasValue ? $"{percent:F0}% / –" : "-",
-            FontSize = 12.5,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(Color.FromRgb(0xE6, 0xED, 0xF3)),
-            Margin = new Thickness(8, 0, 0, 0),
+            FontSize = 13,
+            FontWeight = FontWeights.Bold,
+            Foreground = TextPrimary,
+            Margin = new Thickness(10, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = "5시간/주간 남은 비율",
+            ToolTip = "5시간 / 주간 남은 쿼터 비율",
         };
 
         Grid.SetColumn(name, 0);
-        Grid.SetColumn(percentText, 2);
+        Grid.SetColumn(percentText, 1);
         header.Children.Add(name);
         header.Children.Add(percentText);
-        if (pinChip is not null)
-        {
-            Grid.SetColumn(pinChip, 1);
-            header.Children.Add(pinChip);
-        }
 
         var bar = new ProgressBar
         {
-            Height = 3.5,
+            Height = 5,
             Minimum = 0,
             Maximum = 100,
             Value = Math.Clamp(percent, 0, 100),
             Foreground = accent,
             Background = Track,
-            Margin = new Thickness(0, 3, 0, 0),
+            Margin = new Thickness(0, 7, 0, 5),
         };
+        if (Application.Current?.TryFindResource("PillProgressBar") is Style barStyle)
+        {
+            bar.Style = barStyle;
+        }
 
         var now = DateTimeOffset.Now;
         var resetParts = new List<string>();
         if (windows.Session is { } session)
         {
-            resetParts.Add($"5h {session.FormatResetTime(now)}");
+            resetParts.Add($"5시간 {session.FormatResetTime(now)}");
         }
 
         if (windows.Weekly is { } weekly)
@@ -300,45 +312,24 @@ public partial class FlyoutWindow : Window
             Text = resetParts.Count > 0 ? string.Join(" · ", resetParts) : "-",
             FontSize = 10.5,
             Foreground = Muted,
-            Margin = new Thickness(0, 2, 0, 0),
         };
 
         panel.Children.Add(header);
         panel.Children.Add(bar);
         panel.Children.Add(reset);
 
-        var hover = new SolidColorBrush(Color.FromRgb(0x1E, 0x22, 0x29));
-        row.MouseEnter += (_, _) => row.Background = hover;
-        row.MouseLeave += (_, _) => row.Background = Brushes.Transparent;
-        row.MouseLeftButtonUp += (_, e) =>
+        row.MouseEnter += (_, _) =>
         {
-            e.Handled = true;
-            var applied = _onTogglePin(pinKey);
-            if (!applied)
-            {
-                ShowHint("독에는 최대 3개까지 고정할 수 있습니다. 하나를 해제한 뒤 다시 시도하세요.");
-            }
-
-            RenderSnapshot();
+            row.Background = CardHoverBg;
+            row.BorderBrush = CardHoverBorder;
+        };
+        row.MouseLeave += (_, _) =>
+        {
+            row.Background = CardBg;
+            row.BorderBrush = CardBorder;
         };
 
         return row;
-    }
-
-    private void ShowHint(string message)
-    {
-        HintText.Text = message;
-        HintText.Foreground = new SolidColorBrush(Color.FromRgb(0xD2, 0x99, 0x22));
-
-        _hintTimer?.Stop();
-        _hintTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
-        _hintTimer.Tick += (_, _) =>
-        {
-            _hintTimer?.Stop();
-            HintText.Text = DefaultHint;
-            HintText.Foreground = Muted;
-        };
-        _hintTimer.Start();
     }
 
     private void OnMoreClick(object sender, RoutedEventArgs e)
@@ -379,7 +370,7 @@ public partial class FlyoutWindow : Window
 
         if (history is null)
         {
-            SparkCanvas.Visibility = Visibility.Collapsed;
+            SparkContainer.Visibility = Visibility.Collapsed;
             return;
         }
 
@@ -396,18 +387,18 @@ public partial class FlyoutWindow : Window
 
         if (points.Count < 2)
         {
-            SparkCanvas.Visibility = Visibility.Collapsed;
+            SparkContainer.Visibility = Visibility.Collapsed;
             return;
         }
 
-        SparkCanvas.Visibility = Visibility.Visible;
+        SparkContainer.Visibility = Visibility.Visible;
 
         var min = points.Min(p => p.Total);
         var max = points.Max(p => p.Total);
         var range = max - min;
-        var width = SparkCanvas.Width > 0 ? SparkCanvas.Width : 148;
-        var height = SparkCanvas.Height > 0 ? SparkCanvas.Height : 50;
-        const double pad = 3;
+        var width = SparkCanvas.Width > 0 ? SparkCanvas.Width : 132;
+        var height = SparkCanvas.Height > 0 ? SparkCanvas.Height : 42;
+        const double pad = 4;
 
         var mapped = new List<Point>(points.Count);
         for (var i = 0; i < points.Count; i++)
@@ -420,7 +411,7 @@ public partial class FlyoutWindow : Window
 
         var area = new System.Windows.Shapes.Polygon
         {
-            Fill = new SolidColorBrush(Color.FromArgb(0x30, 0x6E, 0x8C, 0xFF)),
+            Fill = SparkAreaFill,
         };
         foreach (var point in mapped)
         {
@@ -432,26 +423,38 @@ public partial class FlyoutWindow : Window
 
         var line = new System.Windows.Shapes.Polyline
         {
-            Stroke = new SolidColorBrush(Color.FromRgb(0x8A, 0xA5, 0xFF)),
-            StrokeThickness = 1.6,
+            Stroke = SparkLineStroke,
+            StrokeThickness = 1.7,
             StrokeLineJoin = PenLineJoin.Round,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
         };
         foreach (var point in mapped)
         {
             line.Points.Add(point);
         }
 
+        var halo = new System.Windows.Shapes.Ellipse
+        {
+            Width = 9,
+            Height = 9,
+            Fill = SparkDotHalo,
+        };
+        Canvas.SetLeft(halo, mapped[^1].X - 4.5);
+        Canvas.SetTop(halo, mapped[^1].Y - 4.5);
+
         var last = new System.Windows.Shapes.Ellipse
         {
-            Width = 4,
-            Height = 4,
-            Fill = new SolidColorBrush(Color.FromRgb(0xB0, 0xC4, 0xFF)),
+            Width = 4.2,
+            Height = 4.2,
+            Fill = SparkDotCore,
         };
-        Canvas.SetLeft(last, mapped[^1].X - 2);
-        Canvas.SetTop(last, mapped[^1].Y - 2);
+        Canvas.SetLeft(last, mapped[^1].X - 2.1);
+        Canvas.SetTop(last, mapped[^1].Y - 2.1);
 
         SparkCanvas.Children.Add(area);
         SparkCanvas.Children.Add(line);
+        SparkCanvas.Children.Add(halo);
         SparkCanvas.Children.Add(last);
     }
 
@@ -468,6 +471,8 @@ public partial class FlyoutWindow : Window
 
     private async void OnRefreshClick(object sender, RoutedEventArgs e)
     {
+        RefreshButton.IsEnabled = false;
+        RefreshButton.Content = "갱신 중…";
         try
         {
             await _onRefresh();
@@ -478,6 +483,8 @@ public partial class FlyoutWindow : Window
         }
         finally
         {
+            RefreshButton.Content = "↻ 새로고침";
+            RefreshButton.IsEnabled = true;
             RenderSnapshot();
         }
     }
@@ -500,5 +507,11 @@ public partial class FlyoutWindow : Window
         ProviderHealth.Stale => Warn,
         _ => Bad
     };
-}
 
+    private static (SolidColorBrush Bg, SolidColorBrush Border) HealthPillBrushes(ProviderHealth health) => health switch
+    {
+        ProviderHealth.Ok => (GoodPillBg, GoodPillBorder),
+        ProviderHealth.Stale => (WarnPillBg, WarnPillBorder),
+        _ => (BadPillBg, BadPillBorder)
+    };
+}

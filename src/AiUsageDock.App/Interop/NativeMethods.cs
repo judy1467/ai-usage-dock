@@ -36,7 +36,11 @@ namespace AiUsageDock.App.Interop
         // DWM window attributes
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        public const int DWMWA_BORDER_COLOR = 34;
         public const int DWMWCP_ROUND = 2;
+
+        /// <summary>Suppresses DWM's outer system border so the WPF Border draws a single crisp outline.</summary>
+        public const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct RECT
@@ -123,11 +127,31 @@ namespace AiUsageDock.App.Interop
             exStyle |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
             SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(exStyle));
 
+            ApplyRoundedDarkChrome(hwnd, suppressSystemBorder: true);
+        }
+
+        /// <summary>
+        /// Enables Windows 11 DWM rounded corners (with native drop shadow) and dark mode
+        /// on popup/dialog windows such as FlyoutWindow and SettingsWindow.
+        /// </summary>
+        public static void ApplyRoundedDarkChrome(IntPtr hwnd, bool suppressSystemBorder = true)
+        {
+            if (hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
             int darkMode = 1;
             DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref darkMode, sizeof(int));
 
             int cornerPreference = DWMWCP_ROUND;
             DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPreference, sizeof(int));
+
+            if (suppressSystemBorder)
+            {
+                int borderColor = DWMWA_COLOR_NONE;
+                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderColor, sizeof(int));
+            }
         }
 
         /// <summary>

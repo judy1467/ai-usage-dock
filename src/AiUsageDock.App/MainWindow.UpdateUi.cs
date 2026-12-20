@@ -16,12 +16,29 @@ namespace AiUsageDock.App
 {
     public partial class MainWindow
     {
-        private static readonly Brush LowBrush = new SolidColorBrush(Color.FromRgb(0xF8, 0x51, 0x49));
-        private static readonly Brush MidBrush = new SolidColorBrush(Color.FromRgb(0xD2, 0x99, 0x22));
-        private static readonly Brush HighBrush = new SolidColorBrush(Color.FromRgb(0x3F, 0xB9, 0x50));
+        private static readonly Brush LowBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0x51, 0x49)));
+        private static readonly Brush MidBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xE3, 0xA0, 0x28)));
+        private static readonly Brush HighBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x3F, 0xB9, 0x50)));
+        private static readonly Brush DockBgNormalBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x15, 0x18, 0x21)));
+        private static readonly Brush DockBgHoverBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x1C, 0x21, 0x2E)));
+        private static readonly Brush DockBorderNormalBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x30, 0x38, 0x4A)));
+        private static readonly Brush DockBorderHoverBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x43, 0x4F, 0x68)));
+        private static readonly Brush DockBorderErrorBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0x51, 0x49)));
+        private static readonly Brush StatusDownBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xF0, 0x76, 0x3A)));
         private DateTimeOffset _flyoutClosedUtc;
 
-        public Task RefreshAllAsync() => Task.WhenAll(RefreshDeepSeekAsync(), RefreshAntigravityAsync());
+        private static SolidColorBrush Freeze(SolidColorBrush brush)
+        {
+            brush.Freeze();
+            return brush;
+        }
+
+        public Task RefreshAllAsync()
+        {
+            _dsConsecutiveFailures = 0;
+            _dsTimer.Interval = DeepSeekPollInterval;
+            return Task.WhenAll(RefreshDeepSeekAsync(), RefreshAntigravityAsync());
+        }
 
         private async Task RefreshDeepSeekAsync()
         {
@@ -50,6 +67,17 @@ namespace AiUsageDock.App
                         DateTimeOffset.Now,
                         selected.Currency);
                     result = ProviderResult.Ok(result.Snapshot with { DeepSeek = ds with { TodaySpendEstimate = spend } });
+                    _dsConsecutiveFailures = 0;
+                    _dsTimer.Interval = DeepSeekPollInterval;
+                }
+                else if (result.Health == ProviderHealth.NetworkFailed)
+                {
+                    _dsConsecutiveFailures++;
+                    _dsTimer.Interval = AiUsageDock.Core.Scheduling.BackoffPolicy.ComputeDelay(
+                        _dsConsecutiveFailures,
+                        DeepSeekPollInterval,
+                        TimeSpan.FromSeconds(30),
+                        TimeSpan.FromMinutes(30));
                 }
 
                 _store.Apply(DeepSeekAdapter.ProviderId, result);
@@ -92,7 +120,6 @@ namespace AiUsageDock.App
                     _ => "$--.--"
                 });
 
-            var pinned = GetPinned();
             var quotaGroups = _store.LastGoodAntigravity?.QuotaGroups;
             var hasUnifiedGroups = quotaGroups is { Count: > 0 };
 
@@ -102,37 +129,14 @@ namespace AiUsageDock.App
 
             if (hasUnifiedGroups)
             {
-                var matchedUnified = new QuotaGroupSummary?[SlotCount];
-                var usedUnified = new HashSet<QuotaGroupSummary>();
-
-                for (var i = 0; i < SlotCount; i++)
-                {
-                    var key = pinned.ElementAtOrDefault(i);
-                    QuotaGroupSummary? found = null;
-                    if (key is not null)
-                    {
-                        found = quotaGroups!.FirstOrDefault(g =>
-                            !usedUnified.Contains(g) &&
-                            string.Equals(g.DisplayName, key, StringComparison.OrdinalIgnoreCase));
-                    }
-
-                    found ??= quotaGroups!.FirstOrDefault(g => !usedUnified.Contains(g));
-                    if (found is not null)
-                    {
-                        usedUnified.Add(found);
-                    }
-
-                    matchedUnified[i] = found;
-                }
-
                 var visibleTiles = Math.Clamp(quotaGroups!.Count, 1, SlotCount);
                 SetTileSlotVisibility(2, visibleTiles >= 2, TileWidthDip);
                 SetTileSlotVisibility(3, visibleTiles >= 3, TileWidthDip);
                 SetDockWidth(BaseWidthDip - TileWidthDip * (SlotCount - visibleTiles));
 
-                BindQuotaGroupTile(Tile1Label, Tile1Value, Tile1Bar, matchedUnified[0]);
-                BindQuotaGroupTile(Tile2Label, Tile2Value, Tile2Bar, matchedUnified[1]);
-                BindQuotaGroupTile(Tile3Label, Tile3Value, Tile3Bar, matchedUnified[2]);
+                BindQuotaGroupTile(Tile1Label, Tile1Value, Tile1Bar, quotaGroups.ElementAtOrDefault(0));
+                BindQuotaGroupTile(Tile2Label, Tile2Value, Tile2Bar, quotaGroups.ElementAtOrDefault(1));
+                BindQuotaGroupTile(Tile3Label, Tile3Value, Tile3Bar, quotaGroups.ElementAtOrDefault(2));
 
                 var tooltipParts = new List<string> { DeepSeekValueText.Text, Tile1Value.Text };
                 if (visibleTiles >= 2) tooltipParts.Add(Tile2Value.Text);
@@ -141,42 +145,20 @@ namespace AiUsageDock.App
             }
             else
             {
-                SetTileSlotVisibility(2, true, TileWidthDip);
-                SetTileSlotVisibility(3, true, TileWidthDip);
-                SetDockWidth(BaseWidthDip);
-
                 var groups = _store.LastGoodAntigravity?.FamilyGroups;
-                var matched = new ModelQuotaGroup?[SlotCount];
-                var used = new HashSet<ModelQuotaGroup>();
+                var visibleTiles = groups is { Count: > 0 } ? Math.Clamp(groups.Count, 1, SlotCount) : 2;
+                SetTileSlotVisibility(2, visibleTiles >= 2, TileWidthDip);
+                SetTileSlotVisibility(3, visibleTiles >= 3, TileWidthDip);
+                SetDockWidth(BaseWidthDip - TileWidthDip * (SlotCount - visibleTiles));
 
-                for (var i = 0; i < SlotCount; i++)
-                {
-                    var family = pinned.ElementAtOrDefault(i);
-                    ModelQuotaGroup? found = null;
-                    if (groups is not null && family is not null)
-                    {
-                        found = groups.FirstOrDefault(g =>
-                            !used.Contains(g) &&
-                            string.Equals(g.Family, family, StringComparison.OrdinalIgnoreCase));
-                    }
+                BindTile(Tile1Label, Tile1Value, Tile1Bar, groups?.ElementAtOrDefault(0), _store.LastGoodAntigravity);
+                BindTile(Tile2Label, Tile2Value, Tile2Bar, groups?.ElementAtOrDefault(1), _store.LastGoodAntigravity);
+                BindTile(Tile3Label, Tile3Value, Tile3Bar, groups?.ElementAtOrDefault(2), _store.LastGoodAntigravity);
 
-                    if (found is null && groups is not null)
-                    {
-                        found = groups.FirstOrDefault(g => !used.Contains(g));
-                    }
-
-                    if (found is not null)
-                    {
-                        used.Add(found);
-                    }
-
-                    matched[i] = found;
-                }
-
-                BindTile(Tile1Label, Tile1Value, Tile1Bar, matched[0], pinned.ElementAtOrDefault(0), _store.LastGoodAntigravity);
-                BindTile(Tile2Label, Tile2Value, Tile2Bar, matched[1], pinned.ElementAtOrDefault(1), _store.LastGoodAntigravity);
-                BindTile(Tile3Label, Tile3Value, Tile3Bar, matched[2], pinned.ElementAtOrDefault(2), _store.LastGoodAntigravity);
-                _tray?.SetTooltip($"AI Usage Dock · {DeepSeekValueText.Text} · {Tile1Value.Text}/{Tile2Value.Text}/{Tile3Value.Text}");
+                var tooltipParts = new List<string> { DeepSeekValueText.Text, Tile1Value.Text };
+                if (visibleTiles >= 2) tooltipParts.Add(Tile2Value.Text);
+                if (visibleTiles >= 3) tooltipParts.Add(Tile3Value.Text);
+                _tray?.SetTooltip($"AI Usage Dock · {string.Join(" · ", tooltipParts)}");
             }
 
             var antigravityWorking = _store.LastGoodAntigravity is not null;
@@ -187,17 +169,37 @@ namespace AiUsageDock.App
 
             var color = health switch
             {
-                ProviderHealth.Ok => Brushes.LimeGreen,
-                ProviderHealth.Stale => Brushes.Goldenrod,
-                ProviderHealth.AppDown => Brushes.OrangeRed,
-                _ => Brushes.Red
+                ProviderHealth.Ok => HighBrush,
+                ProviderHealth.Stale => MidBrush,
+                ProviderHealth.AppDown => StatusDownBrush,
+                _ => LowBrush
             };
             StatusDot.Fill = color;
 
-            var isError = health is ProviderHealth.AuthFailed or ProviderHealth.ParseFailed or ProviderHealth.NetworkFailed;
-            DockBorder.BorderBrush = new SolidColorBrush(isError ? Color.FromRgb(0xF8, 0x51, 0x49) : Color.FromRgb(0x38, 0x38, 0x3F));
-            ErrorBangText.Visibility = isError ? Visibility.Visible : Visibility.Collapsed;
+            _hasErrorBorder = health is ProviderHealth.AuthFailed or ProviderHealth.ParseFailed or ProviderHealth.NetworkFailed;
+            ApplyDockBorderVisual();
+            ErrorBangText.Visibility = _hasErrorBorder ? Visibility.Visible : Visibility.Collapsed;
             _flyout?.RenderSnapshot();
+        }
+
+        private void ApplyDockBorderVisual()
+        {
+            DockBorder.Background = _isDockHovered ? DockBgHoverBrush : DockBgNormalBrush;
+            DockBorder.BorderBrush = _hasErrorBorder
+                ? DockBorderErrorBrush
+                : (_isDockHovered ? DockBorderHoverBrush : DockBorderNormalBrush);
+        }
+
+        private void OnDockMouseEnter(object sender, MouseEventArgs e)
+        {
+            _isDockHovered = true;
+            ApplyDockBorderVisual();
+        }
+
+        private void OnDockMouseLeave(object sender, MouseEventArgs e)
+        {
+            _isDockHovered = false;
+            ApplyDockBorderVisual();
         }
 
         private void SetTileSlotVisibility(int slotIndex, bool visible, double widthDip)
@@ -275,14 +277,13 @@ namespace AiUsageDock.App
             TextBlock value,
             ProgressBar bar,
             ModelQuotaGroup? group,
-            string? fallbackFamily,
             AntigravitySnapshot? snapshot)
         {
-            var displayName = group?.DisplayName ?? fallbackFamily ?? "—";
+            var displayName = group?.DisplayName ?? "—";
             label.Text = ShortenDisplayName(displayName);
 
             // Taskbar shows "5-hour / weekly" — the second number is the weekly limit.
-            var pair = QuotaWindows.Resolve(snapshot, group?.Family ?? fallbackFamily);
+            var pair = QuotaWindows.Resolve(snapshot, group?.Family);
 
             double? effective;
             if (pair.HasAny)
@@ -339,8 +340,6 @@ namespace AiUsageDock.App
                 _store,
                 RefreshAllAsync,
                 OpenSettingsWindow,
-                TogglePin,
-                GetPinned,
                 () => _historyStore.LoadRecent(DateTimeOffset.UtcNow.AddDays(-7)),
                 () => PreferredCurrency)
             {
@@ -358,19 +357,28 @@ namespace AiUsageDock.App
         private void PositionFlyout(FlyoutWindow flyout)
         {
             var bounds = GetActiveMonitorBoundsDip();
+            var dpi = VisualTreeHelper.GetDpi(this);
+            var scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+            var scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+
+            var dockLeftDip = _lastDockRect.Width > 0 ? _lastDockRect.Left / scaleX : Left;
+            var dockTopDip = _lastDockRect.Height > 0 ? _lastDockRect.Top / scaleY : Top;
+            var dockWidthDip = _lastDockRect.Width > 0 ? _lastDockRect.Width / scaleX : Width;
+            var dockHeightDip = _lastDockRect.Height > 0 ? _lastDockRect.Height / scaleY : ActualHeight;
+
             var width = flyout.ActualWidth > 0 ? flyout.ActualWidth : flyout.Width;
             var height = flyout.ActualHeight > 0
                 ? flyout.ActualHeight
-                : (double.IsNaN(flyout.Height) ? 360 : flyout.Height);
+                : (double.IsNaN(flyout.Height) ? 380 : flyout.Height);
 
             var minLeft = bounds.Left + 8;
             var maxLeft = Math.Max(minLeft, bounds.Right - width - 8);
-            flyout.Left = Math.Clamp(Left + Width - width, minLeft, maxLeft);
+            flyout.Left = Math.Clamp(dockLeftDip + dockWidthDip - width, minLeft, maxLeft);
 
-            var preferredTop = Top - height - 8;
+            var preferredTop = dockTopDip - height - 10;
             if (preferredTop < bounds.Top + 8)
             {
-                preferredTop = Top + ActualHeight + 8;
+                preferredTop = dockTopDip + dockHeightDip + 10;
             }
 
             var minTop = bounds.Top + 8;
@@ -446,72 +454,6 @@ namespace AiUsageDock.App
                 _isSettingsOpen = false;
             }
         }
-
-        private static readonly string[] DefaultPinned = { "Gemini Models", "Claude and GPT models" };
-
-        private bool TogglePin(string key)
-        {
-            var list = (_settings.Pinned ?? Array.Empty<string>()).ToList();
-
-            // Drop stale pin keys (e.g., legacy per-model IDs after switching to unified groups)
-            // so users are never blocked by invisible pinned items.
-            var validKeys = GetValidPinKeys();
-            if (validKeys.Count > 0)
-            {
-                list.RemoveAll(item => !validKeys.Contains(item));
-            }
-
-            var existingIndex = list.FindIndex(item => string.Equals(item, key, StringComparison.OrdinalIgnoreCase));
-            if (existingIndex >= 0)
-            {
-                list.RemoveAt(existingIndex);
-                _settings = _settings with { Pinned = list };
-                _settingsStore.Save(_settings);
-                UpdateDockUi();
-                return true;
-            }
-
-            // The dock has at most three slots; refuse a fourth pin instead of silently hiding it.
-            if (list.Count >= 3)
-            {
-                return false;
-            }
-
-            list.Add(key);
-            _settings = _settings with { Pinned = list };
-            _settingsStore.Save(_settings);
-            UpdateDockUi();
-            return true;
-        }
-
-        private HashSet<string> GetValidPinKeys()
-        {
-            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var ag = _store.LastGoodAntigravity;
-            if (ag is null)
-            {
-                return set;
-            }
-
-            if (ag.QuotaGroups is { Count: > 0 })
-            {
-                foreach (var g in ag.QuotaGroups)
-                {
-                    set.Add(g.DisplayName);
-                }
-            }
-            else
-            {
-                foreach (var g in ag.FamilyGroups)
-                {
-                    set.Add(g.Family);
-                }
-            }
-
-            return set;
-        }
-
-        private IReadOnlyList<string> GetPinned() => _settings.Pinned ?? DefaultPinned;
     }
 }
 

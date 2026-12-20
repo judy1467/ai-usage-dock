@@ -169,4 +169,22 @@ public class UnitTest1
         Assert.Contains("gemini-3.8-flash", families);
         Assert.Contains("claude-opus-5-5", families);
     }
+
+    [Fact]
+    public void QuotaGrouper_GroupsXHighVariantsIntoSameFamily()
+    {
+        var models = new[]
+        {
+            new ModelQuota("gemini-4-neon-low", QuotaGrouper.ExtractFamily("gemini-4-neon-low", "Gemini Neon (Low)"), "Gemini Neon (Low)", 0.9, null),
+            new ModelQuota("gemini-4-neon-high", QuotaGrouper.ExtractFamily("gemini-4-neon-high", "Gemini Neon (High)"), "Gemini Neon (High)", 0.9, null),
+            new ModelQuota("gemini-4-neon-xhigh", QuotaGrouper.ExtractFamily("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"), "Gemini Neon (XHigh)", 0.9, null),
+        };
+
+        var (groups, _) = QuotaGrouper.GroupModels(models);
+
+        Assert.Single(groups);
+        Assert.Equal("gemini-4-neon", groups[0].Family);
+        Assert.Equal("Gemini Neon", groups[0].DisplayName);
+        Assert.Equal("gemini-4-neon-xhigh", groups[0].Models[0].ModelId);
+    }
 }

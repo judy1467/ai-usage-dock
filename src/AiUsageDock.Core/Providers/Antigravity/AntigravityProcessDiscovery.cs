@@ -22,7 +22,7 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
         new(@"--app_data_dir\s+antigravity", RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     private static readonly Regex MainLogPortRegex =
-        new(@"Local:\s+https://127\.0\.0\.1:(\d+)/", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        new(@"Local:\s+https?://127\.0\.0\.1:(\d+)/", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private const string StatusPath = "/exa.language_server_pb.LanguageServerService/GetUserStatus";
     private const int AfInet = 2;
@@ -38,7 +38,8 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
         "{\"metadata\":{\"ideName\":\"antigravity\",\"extensionName\":\"antigravity\",\"ideVersion\":\"unknown\",\"locale\":\"en\"}}";
 
     private readonly Func<IReadOnlyList<(int Pid, string CommandLine)>> _processEnumerator;
-    private readonly Func<int, string, CancellationToken, Task<bool>> _portProber;
+    private readonly Func<string, int, string, CancellationToken, Task<bool>> _endpointProber;
+    private readonly bool _usesDefaultProber;
     private readonly Func<IReadOnlyList<AntigravityEndpoint>>? _daemonEnumerator;
 
     public AntigravityProcessDiscovery(
@@ -47,7 +48,10 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
         Func<IReadOnlyList<AntigravityEndpoint>>? daemonEnumerator = null)
     {
         _processEnumerator = processEnumerator ?? EnumerateLanguageServerProcesses;
-        _portProber = portProber ?? DefaultProbeAsync;
+        _usesDefaultProber = portProber is null;
+        _endpointProber = portProber is null
+            ? DefaultProbeAsync
+            : (_, port, token, ct) => portProber(port, token, ct);
         _daemonEnumerator = daemonEnumerator ?? (processEnumerator is null ? EnumerateDaemonFiles : null);
     }
 
@@ -111,26 +115,45 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
         return ports.Distinct().OrderBy(p => p).ToList();
     }
 
-    public static AntigravityEndpoint? ParseDaemonJson(string? json)
+    public static IReadOnlyList<AntigravityEndpoint> ParseDaemonEndpoints(string? json)
     {
-        if (string.IsNullOrWhiteSpace(json)) return null;
+        if (string.IsNullOrWhiteSpace(json)) return Array.Empty<AntigravityEndpoint>();
         try
         {
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             if (!root.TryGetProperty("pid", out var pidEl) || !pidEl.TryGetInt32(out int pid) || pid <= 0)
-                return null;
-            if (!root.TryGetProperty("httpsPort", out var portEl) || !portEl.TryGetInt32(out int port) || port <= 0 || port > 65535)
-                return null;
+                return Array.Empty<AntigravityEndpoint>();
             if (!root.TryGetProperty("csrfToken", out var tokenEl) || tokenEl.GetString() is not { Length: > 0 } token)
-                return null;
+                return Array.Empty<AntigravityEndpoint>();
 
-            return new AntigravityEndpoint(pid, port, token);
+            var endpoints = new List<AntigravityEndpoint>(2);
+            if (root.TryGetProperty("httpsPort", out var httpsEl) &&
+                httpsEl.TryGetInt32(out int httpsPort) &&
+                httpsPort > 0 && httpsPort <= 65535)
+            {
+                endpoints.Add(new AntigravityEndpoint(pid, httpsPort, token, "https"));
+            }
+
+            if (root.TryGetProperty("httpPort", out var httpEl) &&
+                httpEl.TryGetInt32(out int httpPort) &&
+                httpPort > 0 && httpPort <= 65535)
+            {
+                endpoints.Add(new AntigravityEndpoint(pid, httpPort, token, "http"));
+            }
+
+            return endpoints;
         }
         catch
         {
-            return null;
+            return Array.Empty<AntigravityEndpoint>();
         }
+    }
+
+    public static AntigravityEndpoint? ParseDaemonJson(string? json)
+    {
+        var endpoints = ParseDaemonEndpoints(json);
+        return endpoints.Count > 0 ? endpoints[0] : null;
     }
 
     public async Task<AntigravityDiscoveryResult> DiscoverAsync(CancellationToken ct = default)
@@ -157,7 +180,7 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    if (await _portProber(ep.Port, ep.CsrfToken, ct).ConfigureAwait(false))
+                    if (await _endpointProber(ep.Scheme, ep.Port, ep.CsrfToken, ct).ConfigureAwait(false))
                     {
                         return new AntigravityDiscoveryResult(ep);
                     }
@@ -223,26 +246,31 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
             candidates.AddRange(Enumerable.Range(1908, 9)); // 1908..1916 inclusive
         }
 
+        string[] schemes = _usesDefaultProber ? new[] { "https", "http" } : new[] { "https" };
         foreach (var port in candidates.Distinct())
         {
             ct.ThrowIfCancellationRequested();
             if (port <= 0 || port > 65535) continue;
 
-            try
+            foreach (var scheme in schemes)
             {
-                if (await _portProber(port, csrfToken, ct).ConfigureAwait(false))
+                ct.ThrowIfCancellationRequested();
+                try
                 {
-                    return new AntigravityDiscoveryResult(
-                        new AntigravityEndpoint(processId, port, csrfToken));
+                    if (await _endpointProber(scheme, port, csrfToken, ct).ConfigureAwait(false))
+                    {
+                        return new AntigravityDiscoveryResult(
+                            new AntigravityEndpoint(processId, port, csrfToken, scheme));
+                    }
                 }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                // Port not usable; keep probing the remaining candidates.
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Port or scheme not usable; keep probing the remaining candidates.
+                }
             }
         }
 
@@ -272,8 +300,9 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
         }
     }
 
-    private static async Task<bool> DefaultProbeAsync(int port, string csrfToken, CancellationToken ct)
+    private static async Task<bool> DefaultProbeAsync(string scheme, int port, string csrfToken, CancellationToken ct)
     {
+        var normalizedScheme = string.Equals(scheme, "http", StringComparison.OrdinalIgnoreCase) ? "http" : "https";
         var target = IPAddress.Parse("127.0.0.1");
         var handler = new SocketsHttpHandler
         {
@@ -281,8 +310,11 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
             UseProxy = false,
         };
 
-        handler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, sslErrors) =>
-            sslErrors == SslPolicyErrors.None || IPAddress.IsLoopback(target);
+        if (normalizedScheme == "https")
+        {
+            handler.SslOptions.RemoteCertificateValidationCallback = (_, _, _, sslErrors) =>
+                sslErrors == SslPolicyErrors.None || IPAddress.IsLoopback(target);
+        }
 
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(2.5) };
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -290,7 +322,7 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
 
         using var request = new HttpRequestMessage(
             HttpMethod.Post,
-            $"https://127.0.0.1:{port}{StatusPath}")
+            $"{normalizedScheme}://127.0.0.1:{port}{StatusPath}")
         {
             Content = new StringContent(StatusRequestBody, Encoding.UTF8, "application/json"),
         };
@@ -380,10 +412,12 @@ public sealed class AntigravityProcessDiscovery : IAntigravityDiscovery
                 try
                 {
                     var content = File.ReadAllText(file.FullName, Encoding.UTF8);
-                    var endpoint = ParseDaemonJson(content);
-                    if (endpoint is not null && alivePids.Contains(endpoint.ProcessId))
+                    foreach (var endpoint in ParseDaemonEndpoints(content))
                     {
-                        results.Add(endpoint);
+                        if (alivePids.Contains(endpoint.ProcessId))
+                        {
+                            results.Add(endpoint);
+                        }
                     }
                 }
                 catch

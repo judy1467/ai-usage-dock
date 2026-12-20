@@ -46,7 +46,6 @@ internal sealed class TrayIconHost : IDisposable
                 OpenRequested?.Invoke();
             }
         };
-        _notifyIcon.DoubleClick += (_, _) => OpenRequested?.Invoke();
     }
 
     public void SetTooltip(string text)
