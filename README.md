@@ -1,6 +1,6 @@
 # AI Usage Dock
 
-Windows 10 / 11 작업표시줄에 붙어서 **딥시크(DeepSeek) API 잔액**과 **안티그래비티(Antigravity) 모델별 잔여 쿼터**를 클릭 없이 한눈에 보여주는 **로컬 전용** 데스크톱 위젯입니다. (.NET 10 / WPF)
+Windows 10 / 11 작업표시줄에 붙어서 **딥시크(DeepSeek) API 잔액**과 **안티그래비티(Antigravity) 모델별 잔여 쿼터**를 클릭 없이 한눈에 보여주는 **로컬 전용** 데스크톱 위젯입니다. (**Rust + Win32 / Direct2D / DirectWrite**)
 
 외부 중계 서버로 아무것도 전송하지 않으며, API 키는 Windows DPAPI로 암호화되어 현재 PC의 사용자 계정에만 저장됩니다.
 
@@ -56,8 +56,8 @@ Windows 10 / 11 작업표시줄에 붙어서 **딥시크(DeepSeek) API 잔액**�
 | 항목 | 요구사항 |
 |---|---|
 | OS | **Windows 10 / Windows 11 (x64)** |
-| 빌드 환경 | **[.NET 10.0 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)** |
-| 실행 환경 | **.NET 10.0 Desktop Runtime** (또는 자체 포함 게시) |
+| 빌드 환경 | **[Rust toolchain](https://rustup.rs/) (MSVC target)** |
+| 실행 환경 | **추가 런타임 불필요** (단일 네이티브 `.exe`, 약 0.5 MB) |
 | 딥시크 연동 | *(선택)* [DeepSeek Platform](https://platform.deepseek.com/) API 키 |
 | 안티그래비티 연동 | *(선택)* Antigravity 데스크톱 앱 실행 중 |
 
@@ -67,41 +67,27 @@ Windows 10 / 11 작업표시줄에 붙어서 **딥시크(DeepSeek) API 잔액**�
 
 ## 설치 및 빌드 (Getting Started)
 
-다른 PC에서 저장소를 클론한 뒤 별도 설정 없이 바로 빌드·테스트·실행할 수 있습니다.
+다른 PC에서 저장소를 클론한 뒤 별도 런타임 없이 바로 빌드·테스트·실행할 수 있습니다.
 
 ```powershell
 # 1) 저장소 클론 및 이동
 git clone https://github.com/judy1467/ai-usage-dock.git
 cd ai-usage-dock
 
-# 2) Release 빌드 (경고 0, 오류 0)
-dotnet build AiUsageDock.slnx -c Release
+# 2) 단위 테스트 실행 (38/38 통과)
+cargo test --workspace
 
-# 3) 단위 테스트 실행 (37/37 통과)
-dotnet test AiUsageDock.slnx -c Release
+# 3) Release 빌드 (경고 0, 단일 exe ~0.53 MB)
+cargo build --release
 
 # 4) 앱 실행
-dotnet run --project src\AiUsageDock.App -c Release
-```
-
-### 배포용 실행 파일 생성 (Publish)
-
-프레임워크 종속 빌드 (권장, 용량 작음):
-
-```powershell
-dotnet publish src\AiUsageDock.App -c Release -r win-x64 --self-contained false -o publish
-```
-
-자체 포함 단일 배포 (.NET 런타임 미설치 PC용):
-
-```powershell
-dotnet publish src\AiUsageDock.App -c Release -r win-x64 --self-contained true -o publish
+.\target\release\ai-usage-dock.exe
 ```
 
 > [!IMPORTANT]
-> **재빌드 전 파일 잠금 주의**: 이미 `AiUsageDock.App`이 실행 중이면 빌드 시 실행 파일 복사 오류(`MSB3021` / `MSB3027`)가 발생합니다. 재빌드 전에 트레이 아이콘(우클릭 → 종료) 또는 아래 명령으로 프로세스를 먼저 종료하세요.
+> **재빌드 전 파일 잠금 주의**: 이미 `ai-usage-dock.exe`가 실행 중이면 링커 출력 파일 쓰기 오류가 발생할 수 있습니다. 재빌드 전에 트레이 아이콘(우클릭 → 종료) 또는 아래 명령으로 프로세스를 먼저 종료하세요.
 > ```powershell
-> Stop-Process -Name AiUsageDock.App -Force -ErrorAction SilentlyContinue
+> Stop-Process -Name ai-usage-dock -Force -ErrorAction SilentlyContinue
 > ```
 
 ---
@@ -141,12 +127,11 @@ dotnet publish src\AiUsageDock.App -c Release -r win-x64 --self-contained true -
 
 | 경로 | 설명 |
 |---|---|
-| [`AiUsageDock.slnx`](AiUsageDock.slnx) | .NET 10 솔루션 파일 |
+| [`Cargo.toml`](Cargo.toml) | Rust 워크스페이스 매니페스트 (`crates/core`, `crates/app`) |
 | [`DESIGN.md`](DESIGN.md) | 상세 설계 문서 — 요구사항, 데이터 소스 실측, 아키텍처, UI, Win32, 보안, 테스트 |
 | [`REVIEW.md`](REVIEW.md) | 구현 검증 리포트 — 발견·수정한 결함 및 검증 결과 |
-| [`src/AiUsageDock.Core`](src/AiUsageDock.Core) | 핵심 도메인 모델, 딥시크/안티그래비티 어댑터, 모델 패밀리 그룹핑, DPAPI/캐시/히스토리 저장소, 폴링 스케줄러 |
-| [`src/AiUsageDock.App`](src/AiUsageDock.App) | WPF 애플리케이션 — 작업표시줄 독(`MainWindow`), 상세 플라이아웃(`FlyoutWindow`), 설정(`SettingsWindow`), 트레이(`TrayIconHost`), Win32 Interop |
-| [`tests/AiUsageDock.Core.Tests`](tests/AiUsageDock.Core.Tests) | xUnit 단위 테스트 (파서, 그룹핑, 데몬 탐색, HTTP 스텁, 독 레이아웃 수식, 캐시/히스토리 저장소 등 37개) |
+| [`crates/core`](crates/core) | 핵심 도메인 모델, WinHTTP 전송, 딥시크/안티그래비티 어댑터, 모델 패밀리 그룹핑, DPAPI/캐시/히스토리 저장소, 단위 테스트(38개) |
+| [`crates/app`](crates/app) | Win32 + Direct2D/DirectWrite 애플리케이션 — 작업표시줄 독(`dock_window`), 상세 플라이아웃(`flyout_window`), 설정(`settings_window`), 트레이(`tray`), Win32 Interop |
 | [`tools/probe.ps1`](tools/probe.ps1) | 두 데이터 소스(DeepSeek / Antigravity)를 독립적으로 호출·진단하는 PowerShell 스크립트 |
 | [`tools/make_mocks.py`](tools/make_mocks.py) | `assets/` 내 아키텍처 다이어그램 및 UI 목업 이미지를 생성하는 Python 스크립트 |
 | [`assets/`](assets) | 실행 검증 스크린샷 및 아키텍처 다이어그램 |
