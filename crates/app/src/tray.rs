@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ptr;
 
 use windows::Win32::Foundation::HWND;
@@ -21,37 +22,34 @@ pub const CMD_TRAY_EXIT: u32 = 1004;
 pub struct TrayIconHost {
     hwnd: HWND,
     icon: HICON,
-    tooltip: String,
-    added: bool,
+    added: Cell<bool>,
 }
 
 impl TrayIconHost {
-    pub fn new(hwnd: HWND) -> Self {
+    pub fn new(hwnd: HWND, initial_tooltip: &str) -> Self {
         let icon = create_runtime_icon();
-        let mut host = Self {
+        let host = Self {
             hwnd,
             icon,
-            tooltip: "AI Usage Dock".to_string(),
-            added: false,
+            added: Cell::new(false),
         };
-        host.add();
+        host.add(initial_tooltip);
         host
     }
 
-    pub fn add(&mut self) {
+    pub fn add(&self, tooltip: &str) {
         let mut nid = self.base_nid();
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = self.icon;
-        write_wide_slice(&mut nid.szTip, &self.tooltip);
+        write_wide_slice(&mut nid.szTip, tooltip);
         unsafe {
-            self.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+            self.added.set(Shell_NotifyIconW(NIM_ADD, &nid).as_bool());
         }
     }
 
-    pub fn set_tooltip(&mut self, text: &str) {
-        self.tooltip = text.to_string();
-        if !self.added {
+    pub fn set_tooltip(&self, text: &str) {
+        if !self.added.get() {
             return;
         }
         let mut nid = self.base_nid();
@@ -63,7 +61,7 @@ impl TrayIconHost {
     }
 
     pub fn show_balloon(&self, title: &str, text: &str) {
-        if !self.added {
+        if !self.added.get() {
             return;
         }
         let mut nid = self.base_nid();
@@ -73,6 +71,15 @@ impl TrayIconHost {
         write_wide_slice(&mut nid.szInfo, text);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    pub fn remove(&self) {
+        if self.added.replace(false) {
+            let nid = self.base_nid();
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
         }
     }
 
@@ -88,13 +95,7 @@ impl TrayIconHost {
 
 impl Drop for TrayIconHost {
     fn drop(&mut self) {
-        if self.added {
-            let nid = self.base_nid();
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            }
-            self.added = false;
-        }
+        self.remove();
         if !self.icon.is_invalid() {
             unsafe {
                 let _ = DestroyIcon(self.icon);

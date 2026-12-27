@@ -22,6 +22,15 @@ impl QuotaWindowPair {
             (None, None) => None,
         }
     }
+
+    /// Returns the 5-hour session remaining fraction for progress bars,
+    /// falling back to weekly only when no 5-hour bucket exists.
+    pub fn session_primary(&self) -> Option<f64> {
+        self.session
+            .as_ref()
+            .and_then(|b| b.remaining_fraction)
+            .or_else(|| self.weekly.as_ref().and_then(|b| b.remaining_fraction))
+    }
 }
 
 pub fn resolve_windows(
@@ -154,14 +163,17 @@ mod tests {
         assert!((flash.weekly.as_ref().unwrap().remaining_fraction.unwrap() - 0.8161635).abs() < 1e-6);
         assert_eq!(format_pair(&flash), "100% / 82%");
         assert!((flash.effective().unwrap() - 0.8161635).abs() < 1e-6);
+        assert!((flash.session_primary().unwrap() - 1.0).abs() < 1e-6);
 
         let claude = resolve_windows(Some(&snapshot), Some("claude-opus-5-5"));
         assert_eq!(format_pair(&claude), "100% / 49%");
+        assert!((claude.session_primary().unwrap() - 1.0).abs() < 1e-6);
 
         let argon = resolve_windows(Some(&snapshot), Some("gemini-4-argon"));
         assert!(argon.session.is_none());
         assert_eq!(format_pair(&argon), "– / 0%");
         assert!((argon.effective().unwrap() - 0.0027796).abs() < 1e-6);
+        assert!((argon.session_primary().unwrap() - 0.0027796).abs() < 1e-6);
     }
 
     #[test]
@@ -191,5 +203,6 @@ mod tests {
         let empty = from_group(None);
         assert!(!empty.has_any());
         assert!(empty.effective().is_none());
+        assert!(empty.session_primary().is_none());
     }
 }

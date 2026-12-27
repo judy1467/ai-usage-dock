@@ -153,7 +153,7 @@ pub fn create_flyout_window(
         spark_values: Vec::new(),
     }));
 
-    rc.borrow_mut().reload_sparkline();
+    reload_sparkline(&rc);
     unsafe {
         store_userdata(hwnd, rc.clone());
     }
@@ -172,15 +172,134 @@ pub fn invalidate_flyout(hwnd: HWND) {
     }
     unsafe {
         if let Some(rc) = get_userdata::<FlyoutState>(hwnd) {
-            rc.borrow_mut().reload_sparkline();
+            reload_sparkline(&rc);
             sync_flyout_position(&rc);
         }
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
 
+fn reload_sparkline(rc: &Rc<RefCell<FlyoutState>>) {
+    let state = rc.borrow().state.clone();
+    let snap = state.usage_store.snapshot();
+    let pref = state.preferred_currency();
+    let active_currency = snap
+        .last_good_deepseek
+        .as_ref()
+        .and_then(|ds| ds.get_by_currency(&pref))
+        .map(|b| b.currency.clone())
+        .unwrap_or(pref);
+
+    let history = state
+        .history_store
+        .load_recent(Utc::now() - ChronoDuration::days(7));
+    let mut pts: Vec<(DateTime<Utc>, f64)> = history
+        .into_iter()
+        .filter(|p| p.currency.eq_ignore_ascii_case(&active_currency))
+        .filter_map(|p| p.total.to_string().parse::<f64>().ok().map(|v| (p.timestamp, v)))
+        .collect();
+    pts.sort_by_key(|(ts, _)| *ts);
+    if pts.len() > 80 {
+        pts.drain(0..pts.len() - 80);
+    }
+    let values: Vec<f64> = pts.into_iter().map(|(_, v)| v).collect();
+    rc.borrow_mut().spark_values = values;
+}
+
+fn build_flyout_rows(state: &AppState) -> Vec<FlyoutRow> {
+    let snap = state.usage_store.snapshot();
+    let Some(ag) = snap.last_good_antigravity.as_ref() else {
+        return Vec::new();
+    };
+    let now = Utc::now();
+
+    if let Some(qgroups) = ag.quota_groups.as_deref().filter(|g| !g.is_empty()) {
+        qgroups
+            .iter()
+            .map(|g| {
+                let pair = from_group(Some(g));
+                make_row(&g.display_name, &pair, None, None, now)
+            })
+            .collect()
+    } else {
+        ag.family_groups
+            .iter()
+            .map(|g| {
+                let pair = resolve_windows(Some(ag), Some(&g.family));
+                let fallback_reset = g.models.first().and_then(|m| m.reset_at);
+                make_row(
+                    &g.display_name,
+                    &pair,
+                    g.remaining_fraction,
+                    fallback_reset,
+                    now,
+                )
+            })
+            .collect()
+    }
+}
+
+fn active_monitor_rect(state: &AppState) -> DockRect {
+    let mon = state.settings().dock.monitor;
+    let bars = get_taskbars();
+    if let Some(tb) = select_taskbar(&bars, Some(&mon)) {
+        tb.monitor
+    } else {
+        DockRect::new(0, 0, 1920, 1080)
+    }
+}
+
 fn sync_flyout_position(rc: &Rc<RefCell<FlyoutState>>) {
-    let (hwnd, left, top, w_px, h_px) = rc.borrow_mut().compute_window_placement();
+    let (hwnd, dock_hwnd, dock_rect, state) = {
+        let st = rc.borrow();
+        (st.hwnd, st.dock_hwnd, st.dock_rect, st.state.clone())
+    };
+
+    let rows = build_flyout_rows(&state);
+    let content_h = if rows.is_empty() {
+        44.0
+    } else {
+        rows.len() as f32 * CARD_HEIGHT_DIP
+            + (rows.len().saturating_sub(1)) as f32 * CARD_GAP_DIP
+    };
+    let list_top_dip = 216.0;
+    let list_height_dip = content_h.min(LIST_MAX_HEIGHT_DIP);
+    let max_scroll = (content_h - list_height_dip).max(0.0);
+
+    let total_h = (list_top_dip + list_height_dip + 42.0).min(FLYOUT_MAX_HEIGHT_DIP);
+
+    let mut scale = dpi_scale_for_hwnd(hwnd);
+    if scale <= 0.0 {
+        scale = dpi_scale_for_hwnd(dock_hwnd);
+    }
+    let w_px = (FLYOUT_WIDTH_DIP as f64 * scale).round() as i32;
+    let h_px = (total_h as f64 * scale).round() as i32;
+
+    // Query monitor bounds outside any RefCell borrow (get_taskbars invokes SHAppBarMessage).
+    let monitor = active_monitor_rect(&state);
+    let margin = (8.0 * scale).round() as i32;
+    let gap = (10.0 * scale).round() as i32;
+
+    let min_left = monitor.left + margin;
+    let max_left = (monitor.right() - w_px - margin).max(min_left);
+    let left = (dock_rect.right() - w_px).clamp(min_left, max_left);
+
+    let mut top = dock_rect.top - h_px - gap;
+    if top < monitor.top + margin {
+        top = dock_rect.bottom() + gap;
+    }
+    let min_top = monitor.top + margin;
+    let max_top = (monitor.bottom() - h_px - margin).max(min_top);
+    top = top.clamp(min_top, max_top);
+
+    {
+        let mut st = rc.borrow_mut();
+        st.list_top_dip = list_top_dip;
+        st.list_height_dip = list_height_dip;
+        st.max_scroll = max_scroll;
+        st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
+    }
+
     unsafe {
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, left, top, w_px, h_px, SWP_NOACTIVATE);
     }
@@ -192,142 +311,81 @@ enum ClickAction {
     OpenMoreMenu { anchor: POINT, dock_hwnd: HWND },
 }
 
-impl FlyoutState {
-    fn reload_sparkline(&mut self) {
-        let snap = self.state.usage_store.snapshot();
-        let pref = self.state.preferred_currency();
-        let active_currency = snap
-            .last_good_deepseek
-            .as_ref()
-            .and_then(|ds| ds.get_by_currency(&pref))
-            .map(|b| b.currency.clone())
-            .unwrap_or(pref);
+struct FlyoutPaintCtx {
+    hwnd: HWND,
+    state: Arc<AppState>,
+    d2d: Rc<D2dResources>,
+    hover_refresh: bool,
+    hover_more: bool,
+    hover_row: Option<usize>,
+    scroll_y: f32,
+    max_scroll: f32,
+    list_top_dip: f32,
+    list_height_dip: f32,
+    refresh_rect: D2D_RECT_F,
+    more_rect: D2D_RECT_F,
+    spark_values: Vec<f64>,
+}
 
-        let history = self
-            .state
-            .history_store
-            .load_recent(Utc::now() - ChronoDuration::days(7));
-        let mut pts: Vec<(DateTime<Utc>, f64)> = history
-            .into_iter()
-            .filter(|p| p.currency.eq_ignore_ascii_case(&active_currency))
-            .filter_map(|p| p.total.to_string().parse::<f64>().ok().map(|v| (p.timestamp, v)))
-            .collect();
-        pts.sort_by_key(|(ts, _)| *ts);
-        if pts.len() > 80 {
-            pts.drain(0..pts.len() - 80);
-        }
-        self.spark_values = pts.into_iter().map(|(_, v)| v).collect();
+fn ensure_flyout_rt(rc: &Rc<RefCell<FlyoutState>>) -> Option<ID2D1HwndRenderTarget> {
+    let (hwnd, d2d, existing) = {
+        let st = rc.borrow();
+        (st.hwnd, st.d2d.clone(), st.rt.clone())
+    };
+    if let Some(rt) = existing {
+        return Some(rt);
     }
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rect);
+    }
+    let w = (rect.right - rect.left).max(1) as u32;
+    let h = (rect.bottom - rect.top).max(1) as u32;
+    let dpi = dpi_for_hwnd(hwnd) as f32;
+    let rt = d2d.create_hwnd_target(hwnd, w, h, dpi).ok()?;
+    let prev = rc.borrow_mut().rt.replace(rt.clone());
+    drop(prev);
+    Some(rt)
+}
 
+fn paint_flyout(rc: &Rc<RefCell<FlyoutState>>) {
+    let Some(rt) = ensure_flyout_rt(rc) else {
+        return;
+    };
+    let mut ctx = {
+        let st = rc.borrow();
+        FlyoutPaintCtx {
+            hwnd: st.hwnd,
+            state: st.state.clone(),
+            d2d: st.d2d.clone(),
+            hover_refresh: st.hover_refresh,
+            hover_more: st.hover_more,
+            hover_row: st.hover_row,
+            scroll_y: st.scroll_y,
+            max_scroll: st.max_scroll,
+            list_top_dip: st.list_top_dip,
+            list_height_dip: st.list_height_dip,
+            refresh_rect: st.refresh_rect,
+            more_rect: st.more_rect,
+            spark_values: st.spark_values.clone(),
+        }
+    };
+    let ok = ctx.draw(&rt);
+    let old_rt = {
+        let mut st = rc.borrow_mut();
+        st.refresh_rect = ctx.refresh_rect;
+        st.more_rect = ctx.more_rect;
+        if ok { None } else { st.rt.take() }
+    };
+    drop(old_rt);
+}
+
+impl FlyoutPaintCtx {
     fn build_rows(&self) -> Vec<FlyoutRow> {
-        let snap = self.state.usage_store.snapshot();
-        let Some(ag) = snap.last_good_antigravity.as_ref() else {
-            return Vec::new();
-        };
-        let now = Utc::now();
-
-        if let Some(qgroups) = ag.quota_groups.as_deref().filter(|g| !g.is_empty()) {
-            qgroups
-                .iter()
-                .map(|g| {
-                    let pair = from_group(Some(g));
-                    make_row(&g.display_name, &pair, None, None, now)
-                })
-                .collect()
-        } else {
-            ag.family_groups
-                .iter()
-                .map(|g| {
-                    let pair = resolve_windows(Some(ag), Some(&g.family));
-                    let fallback_reset = g.models.first().and_then(|m| m.reset_at);
-                    make_row(
-                        &g.display_name,
-                        &pair,
-                        g.remaining_fraction,
-                        fallback_reset,
-                        now,
-                    )
-                })
-                .collect()
-        }
+        build_flyout_rows(&self.state)
     }
 
-    fn compute_window_placement(&mut self) -> (HWND, i32, i32, i32, i32) {
-        let rows = self.build_rows();
-        let content_h = if rows.is_empty() {
-            44.0
-        } else {
-            rows.len() as f32 * CARD_HEIGHT_DIP
-                + (rows.len().saturating_sub(1)) as f32 * CARD_GAP_DIP
-        };
-        self.list_top_dip = 216.0;
-        self.list_height_dip = content_h.min(LIST_MAX_HEIGHT_DIP);
-        self.max_scroll = (content_h - self.list_height_dip).max(0.0);
-        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
-
-        let total_h = (self.list_top_dip + self.list_height_dip + 42.0).min(FLYOUT_MAX_HEIGHT_DIP);
-
-        let mut scale = dpi_scale_for_hwnd(self.hwnd);
-        if scale <= 0.0 {
-            scale = dpi_scale_for_hwnd(self.dock_hwnd);
-        }
-        let w_px = (FLYOUT_WIDTH_DIP as f64 * scale).round() as i32;
-        let h_px = (total_h as f64 * scale).round() as i32;
-
-        let monitor = self.active_monitor_rect();
-        let margin = (8.0 * scale).round() as i32;
-        let gap = (10.0 * scale).round() as i32;
-
-        let min_left = monitor.left + margin;
-        let max_left = (monitor.right() - w_px - margin).max(min_left);
-        let left = (self.dock_rect.right() - w_px).clamp(min_left, max_left);
-
-        let mut top = self.dock_rect.top - h_px - gap;
-        if top < monitor.top + margin {
-            top = self.dock_rect.bottom() + gap;
-        }
-        let min_top = monitor.top + margin;
-        let max_top = (monitor.bottom() - h_px - margin).max(min_top);
-        top = top.clamp(min_top, max_top);
-
-        (self.hwnd, left, top, w_px, h_px)
-    }
-
-    fn active_monitor_rect(&self) -> DockRect {
-        let mon = self.state.settings().dock.monitor;
-        let bars = get_taskbars();
-        if let Some(tb) = select_taskbar(&bars, Some(&mon)) {
-            tb.monitor
-        } else {
-            DockRect::new(0, 0, 1920, 1080)
-        }
-    }
-
-    fn ensure_rt(&mut self) -> Option<ID2D1HwndRenderTarget> {
-        if let Some(rt) = &self.rt {
-            return Some(rt.clone());
-        }
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut rc);
-        }
-        let w = (rc.right - rc.left).max(1) as u32;
-        let h = (rc.bottom - rc.top).max(1) as u32;
-        let dpi = dpi_for_hwnd(self.hwnd) as f32;
-        match self.d2d.create_hwnd_target(self.hwnd, w, h, dpi) {
-            Ok(rt) => {
-                self.rt = Some(rt.clone());
-                Some(rt)
-            }
-            Err(_) => None,
-        }
-    }
-
-    fn paint(&mut self) {
-        let Some(rt) = self.ensure_rt() else {
-            return;
-        };
-
+    fn draw(&mut self, rt: &ID2D1HwndRenderTarget) -> bool {
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
@@ -813,11 +871,11 @@ impl FlyoutState {
         }
 
         let end = unsafe { rt.EndDraw(None, None) };
-        if end.is_err() {
-            self.rt = None;
-        }
+        end.is_ok()
     }
+}
 
+impl FlyoutState {
     fn hit_test_dip(&self, x: f32, y: f32) -> (bool, bool, Option<usize>) {
         let on_refresh = pt_in_rect(x, y, self.refresh_rect);
         let on_more = pt_in_rect(x, y, self.more_rect);
@@ -829,7 +887,7 @@ impl FlyoutState {
             let stride = CARD_HEIGHT_DIP + CARD_GAP_DIP;
             let idx = (rel_y / stride).floor() as isize;
             if idx >= 0 && (rel_y - idx as f32 * stride) <= CARD_HEIGHT_DIP {
-                let count = self.build_rows().len();
+                let count = build_flyout_rows(&self.state).len();
                 if (idx as usize) < count {
                     row_hit = Some(idx as usize);
                 }
@@ -838,12 +896,11 @@ impl FlyoutState {
         (on_refresh, on_more, row_hit)
     }
 
-    fn resolve_click(&self, x: f32, y: f32) -> ClickAction {
+    fn resolve_click(&self, x: f32, y: f32, scale: f32) -> ClickAction {
         if pt_in_rect(x, y, self.refresh_rect) {
             return ClickAction::Refresh;
         }
         if pt_in_rect(x, y, self.more_rect) {
-            let scale = dpi_scale_for_hwnd(self.hwnd) as f32;
             let pt = POINT {
                 x: (self.more_rect.left * scale).round() as i32,
                 y: (self.more_rect.bottom * scale).round() as i32,
@@ -864,13 +921,13 @@ fn make_row(
     fallback_reset: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> FlyoutRow {
-    let effective = windows.effective().or(fallback_fraction);
-    let percent = effective
+    let primary = windows.session_primary().or(fallback_fraction);
+    let percent = primary
         .map(|v| (v * 100.0).clamp(0.0, 100.0))
         .unwrap_or(0.0);
     let value_text = if windows.has_any() {
         format_pair(windows)
-    } else if effective.is_some() {
+    } else if primary.is_some() {
         format!("{percent:.0}% / –")
     } else {
         "-".to_string()
@@ -896,7 +953,7 @@ fn make_row(
         display_name: display_name.to_string(),
         value_text,
         percent,
-        has_value: effective.is_some(),
+        has_value: primary.is_some(),
         reset_text,
     }
 }
@@ -952,7 +1009,7 @@ unsafe extern "system" fn flyout_wndproc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            rc.borrow_mut().paint();
+            paint_flyout(&rc);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -970,7 +1027,8 @@ unsafe extern "system" fn flyout_wndproc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            rc.borrow_mut().rt = None;
+            let old_rt = rc.borrow_mut().rt.take();
+            drop(old_rt);
             sync_flyout_position(&rc);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -1076,7 +1134,7 @@ unsafe extern "system" fn flyout_wndproc(
             let scale = dpi_scale_for_hwnd(hwnd) as f32;
             let x = (lparam.0 as i16) as f32 / scale;
             let y = ((lparam.0 >> 16) as i16) as f32 / scale;
-            let action = rc.borrow().resolve_click(x, y);
+            let action = rc.borrow().resolve_click(x, y, scale);
             match action {
                 ClickAction::None => {}
                 ClickAction::Refresh => {

@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,13 +61,15 @@ const CMD_MENU_REFRESH: u32 = 1101;
 const CMD_MENU_SETTINGS: u32 = 1102;
 const CMD_MENU_EXIT: u32 = 1103;
 
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
 struct DockState {
     hwnd: HWND,
     ui_thread_id: u32,
     state: Arc<AppState>,
     d2d: Rc<D2dResources>,
     rt: Option<ID2D1HwndRenderTarget>,
-    tray: Option<TrayIconHost>,
+    tray: Option<Rc<TrayIconHost>>,
     flyout_hwnd: Option<HWND>,
     settings_hwnd: Option<HWND>,
     flyout_closed_at: Option<Instant>,
@@ -77,9 +79,15 @@ struct DockState {
     hidden_for_fullscreen: bool,
     hovered: bool,
     tracking_leave: bool,
-    taskbar_created_msg: u32,
     vm: DockViewModel,
     last_ds_timer_ms: u32,
+}
+
+struct DockPaintCtx {
+    hwnd: HWND,
+    d2d: Rc<D2dResources>,
+    hovered: bool,
+    vm: DockViewModel,
 }
 
 struct GeometryPlan {
@@ -135,14 +143,14 @@ pub fn create_dock_window(
 
     let tb_created_w = to_wide("TaskbarCreated");
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(tb_created_w.as_ptr())) };
+    TASKBAR_CREATED_MSG.store(taskbar_created_msg, Ordering::Relaxed);
 
     let vm = state.build_dock_view_model();
     let width_dip = vm.target_width_dip;
     let ds_ms = state.deepseek_timer_ms();
     let ag_ms = state.antigravity_interval().as_millis() as u32;
 
-    let mut tray = TrayIconHost::new(hwnd);
-    tray.set_tooltip(&vm.tooltip);
+    let tray = Rc::new(TrayIconHost::new(hwnd, &vm.tooltip));
 
     state.ui_hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
 
@@ -162,7 +170,6 @@ pub fn create_dock_window(
         hidden_for_fullscreen: false,
         hovered: false,
         tracking_leave: false,
-        taskbar_created_msg,
         vm,
         last_ds_timer_ms: ds_ms,
     }));
@@ -185,12 +192,58 @@ pub fn create_dock_window(
 }
 
 fn sync_dock_geometry(rc: &Rc<RefCell<DockState>>) {
-    let (hwnd, plan) = {
-        let mut st = rc.borrow_mut();
-        let hwnd = st.hwnd;
-        let plan = st.plan_geometry();
-        (hwnd, plan)
+    let (hwnd, width_dip, state) = {
+        let st = rc.borrow();
+        (st.hwnd, st.width_dip, st.state.clone())
     };
+
+    // Perform Win32 / Shell IPC calls (SHAppBarMessage, EnumWindows, DPI query)
+    // strictly outside any RefCell borrow so re-entrant WndProc messages never panic.
+    let settings = state.settings();
+    let bars = get_taskbars();
+    let Some(tb) = select_taskbar(&bars, Some(&settings.dock.monitor)) else {
+        return;
+    };
+
+    let scale = dpi_scale_for_hwnd(hwnd);
+    let layout = compute_dock_layout(&DockLayoutRequest {
+        taskbar: tb.rect,
+        edge: tb.edge,
+        auto_hide: tb.auto_hide,
+        monitor: tb.monitor,
+        dpi_scale: scale,
+        width_dip,
+        desired_height_dip: DOCK_HEIGHT_DIP,
+        min_on_taskbar_height_dip: MIN_ON_TASKBAR_HEIGHT_DIP,
+        offset_px: settings.dock.offset_x,
+        tray_reserve_dip: TRAY_RESERVE_DIP,
+        gap_dip: 4,
+        prefer_on_taskbar: true,
+    });
+
+    let plan = {
+        let mut st = rc.borrow_mut();
+        if st.width_dip != width_dip {
+            return;
+        }
+        let new_owner = if tb.handle != st.owned_taskbar {
+            st.owned_taskbar = tb.handle;
+            Some(tb.handle)
+        } else {
+            None
+        };
+        let new_rect = if layout.rect != st.last_dock_rect {
+            st.last_dock_rect = layout.rect;
+            Some(layout.rect)
+        } else {
+            None
+        };
+        GeometryPlan {
+            new_owner,
+            new_rect,
+        }
+    };
+
     if let Some(owner) = plan.new_owner {
         set_window_owner(hwnd, owner);
     }
@@ -210,29 +263,38 @@ fn sync_dock_geometry(rc: &Rc<RefCell<DockState>>) {
 }
 
 fn refresh_ui(rc: &Rc<RefCell<DockState>>) {
-    let (hwnd, geometry_changed, new_ds_timer, flyout_to_invalidate) = {
+    let state = rc.borrow().state.clone();
+    state.update_queued.store(false, Ordering::SeqCst);
+    let vm = state.build_dock_view_model();
+    let tip = vm.tooltip.clone();
+    let ds_ms = state.deepseek_timer_ms();
+
+    let (hwnd, tray, geometry_changed, new_ds_timer, flyout_to_invalidate) = {
         let mut st = rc.borrow_mut();
-        st.state.update_queued.store(false, Ordering::SeqCst);
-        st.vm = st.state.build_dock_view_model();
-        let tip = st.vm.tooltip.clone();
-        if let Some(tray) = st.tray.as_mut() {
-            tray.set_tooltip(&tip);
-        }
+        st.vm = vm;
         let mut geom_changed = false;
         if st.width_dip != st.vm.target_width_dip {
             st.width_dip = st.vm.target_width_dip;
             geom_changed = true;
         }
-        let ds_ms = st.state.deepseek_timer_ms();
         let timer_update = if ds_ms != st.last_ds_timer_ms {
             st.last_ds_timer_ms = ds_ms;
             Some(ds_ms.max(30_000))
         } else {
             None
         };
-        (st.hwnd, geom_changed, timer_update, st.flyout_hwnd)
+        (
+            st.hwnd,
+            st.tray.clone(),
+            geom_changed,
+            timer_update,
+            st.flyout_hwnd,
+        )
     };
 
+    if let Some(tray) = tray {
+        tray.set_tooltip(&tip);
+    }
     if geometry_changed {
         sync_dock_geometry(rc);
     }
@@ -252,25 +314,25 @@ fn refresh_ui(rc: &Rc<RefCell<DockState>>) {
 }
 
 fn handle_tick(rc: &Rc<RefCell<DockState>>) {
-    let (hwnd, hide_on_fs, was_hidden, skip) = {
+    let (hwnd, flyout_hwnd, settings_hwnd, state, was_hidden) = {
         let st = rc.borrow();
-        let flyout_open = st
-            .flyout_hwnd
-            .is_some_and(|h| unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() });
-        let settings_open = st
-            .settings_hwnd
-            .is_some_and(|h| unsafe { IsWindow(h).as_bool() });
         (
             st.hwnd,
-            st.state.settings().dock.hide_on_fullscreen,
+            st.flyout_hwnd,
+            st.settings_hwnd,
+            st.state.clone(),
             st.hidden_for_fullscreen,
-            flyout_open || settings_open,
         )
     };
-    if skip {
+
+    let flyout_open = flyout_hwnd
+        .is_some_and(|h| unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() });
+    let settings_open = settings_hwnd.is_some_and(|h| unsafe { IsWindow(h).as_bool() });
+    if flyout_open || settings_open {
         return;
     }
 
+    let hide_on_fs = state.settings().dock.hide_on_fullscreen;
     let fullscreen = hide_on_fs && is_fullscreen_foreground(hwnd);
     if fullscreen != was_hidden {
         rc.borrow_mut().hidden_for_fullscreen = fullscreen;
@@ -322,17 +384,14 @@ fn toggle_flyout(rc: &Rc<RefCell<DockState>>) {
 }
 
 fn open_settings(rc: &Rc<RefCell<DockState>>) {
-    let (already_open, old_flyout, hwnd, state, d2d) = {
-        let mut st = rc.borrow_mut();
-        let open = st
-            .settings_hwnd
-            .is_some_and(|h| unsafe { IsWindow(h).as_bool() });
-        let fly = if open { None } else { st.flyout_hwnd.take() };
-        (open, fly, st.hwnd, st.state.clone(), st.d2d.clone())
+    let (existing_settings, hwnd, state, d2d) = {
+        let st = rc.borrow();
+        (st.settings_hwnd, st.hwnd, st.state.clone(), st.d2d.clone())
     };
-    if already_open {
+    if existing_settings.is_some_and(|h| unsafe { IsWindow(h).as_bool() }) {
         return;
     }
+    let old_flyout = rc.borrow_mut().flyout_hwnd.take();
     if let Some(fh) = old_flyout {
         if unsafe { IsWindow(fh).as_bool() } {
             unsafe {
@@ -357,16 +416,19 @@ fn request_exit(rc: &Rc<RefCell<DockState>>) {
 }
 
 fn apply_saved_settings(rc: &Rc<RefCell<DockState>>) {
-    let (hwnd, opacity, ag_ms, ds_ms, state) = {
-        let mut st = rc.borrow_mut();
-        let s = st.state.reload_settings();
-        let ag = st.state.antigravity_interval().as_millis() as u32;
-        let ds = st.state.deepseek_timer_ms();
-        st.last_ds_timer_ms = ds;
-        st.last_dock_rect = DockRect::default();
-        (st.hwnd, s.dock.opacity, ag, ds, st.state.clone())
+    let (hwnd, state) = {
+        let st = rc.borrow();
+        (st.hwnd, st.state.clone())
     };
-    set_window_opacity(hwnd, opacity);
+    let s = state.reload_settings();
+    let ag_ms = state.antigravity_interval().as_millis() as u32;
+    let ds_ms = state.deepseek_timer_ms();
+    {
+        let mut st = rc.borrow_mut();
+        st.last_ds_timer_ms = ds_ms;
+        st.last_dock_rect = DockRect::default();
+    }
+    set_window_opacity(hwnd, s.dock.opacity);
     unsafe {
         SetTimer(hwnd, TIMER_AG, ag_ms.max(5_000), None);
         SetTimer(hwnd, TIMER_DS, ds_ms.max(30_000), None);
@@ -376,78 +438,48 @@ fn apply_saved_settings(rc: &Rc<RefCell<DockState>>) {
     state.spawn_refresh_all();
 }
 
-impl DockState {
-    fn plan_geometry(&mut self) -> GeometryPlan {
-        let settings = self.state.settings();
-        let bars = get_taskbars();
-        let Some(tb) = select_taskbar(&bars, Some(&settings.dock.monitor)) else {
-            return GeometryPlan {
-                new_owner: None,
-                new_rect: None,
-            };
-        };
-
-        let new_owner = if tb.handle != self.owned_taskbar {
-            self.owned_taskbar = tb.handle;
-            Some(tb.handle)
-        } else {
-            None
-        };
-
-        let scale = dpi_scale_for_hwnd(self.hwnd);
-        let layout = compute_dock_layout(&DockLayoutRequest {
-            taskbar: tb.rect,
-            edge: tb.edge,
-            auto_hide: tb.auto_hide,
-            monitor: tb.monitor,
-            dpi_scale: scale,
-            width_dip: self.width_dip,
-            desired_height_dip: DOCK_HEIGHT_DIP,
-            min_on_taskbar_height_dip: MIN_ON_TASKBAR_HEIGHT_DIP,
-            offset_px: settings.dock.offset_x,
-            tray_reserve_dip: TRAY_RESERVE_DIP,
-            gap_dip: 4,
-            prefer_on_taskbar: true,
-        });
-
-        let new_rect = if layout.rect != self.last_dock_rect {
-            self.last_dock_rect = layout.rect;
-            Some(layout.rect)
-        } else {
-            None
-        };
-
-        GeometryPlan {
-            new_owner,
-            new_rect,
-        }
+fn ensure_dock_rt(rc: &Rc<RefCell<DockState>>) -> Option<ID2D1HwndRenderTarget> {
+    let (hwnd, d2d, existing) = {
+        let st = rc.borrow();
+        (st.hwnd, st.d2d.clone(), st.rt.clone())
+    };
+    if let Some(rt) = existing {
+        return Some(rt);
     }
-
-    fn ensure_rt(&mut self) -> Option<ID2D1HwndRenderTarget> {
-        if let Some(rt) = &self.rt {
-            return Some(rt.clone());
-        }
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut rc);
-        }
-        let w = (rc.right - rc.left).max(1) as u32;
-        let h = (rc.bottom - rc.top).max(1) as u32;
-        let dpi = dpi_for_hwnd(self.hwnd) as f32;
-        match self.d2d.create_hwnd_target(self.hwnd, w, h, dpi) {
-            Ok(rt) => {
-                self.rt = Some(rt.clone());
-                Some(rt)
-            }
-            Err(_) => None,
-        }
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rect);
     }
+    let w = (rect.right - rect.left).max(1) as u32;
+    let h = (rect.bottom - rect.top).max(1) as u32;
+    let dpi = dpi_for_hwnd(hwnd) as f32;
+    let rt = d2d.create_hwnd_target(hwnd, w, h, dpi).ok()?;
+    let prev = rc.borrow_mut().rt.replace(rt.clone());
+    drop(prev);
+    Some(rt)
+}
 
-    fn paint(&mut self) {
-        let Some(rt) = self.ensure_rt() else {
-            return;
-        };
+fn paint_dock(rc: &Rc<RefCell<DockState>>) {
+    let Some(rt) = ensure_dock_rt(rc) else {
+        return;
+    };
+    let ctx = {
+        let st = rc.borrow();
+        DockPaintCtx {
+            hwnd: st.hwnd,
+            d2d: st.d2d.clone(),
+            hovered: st.hovered,
+            vm: st.vm.clone(),
+        }
+    };
+    if !ctx.draw(&rt) {
+        let old = rc.borrow_mut().rt.take();
+        drop(old);
+    }
+}
 
+impl DockPaintCtx {
+    fn draw(&self, rt: &ID2D1HwndRenderTarget) -> bool {
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
@@ -583,9 +615,7 @@ impl DockState {
         );
 
         let end = unsafe { rt.EndDraw(None, None) };
-        if end.is_err() {
-            self.rt = None;
-        }
+        end.is_ok()
     }
 }
 
@@ -599,31 +629,34 @@ unsafe extern "system" fn dock_wndproc(
         let _ = take_userdata::<DockState>(hwnd);
         return LRESULT(0);
     }
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
 
     let Some(rc) = get_userdata::<DockState>(hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
 
-    let tb_msg = rc.borrow().taskbar_created_msg;
+    let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if tb_msg != 0 && msg == tb_msg {
-        {
+        let (tray, tip) = {
             let mut st = rc.borrow_mut();
-            if let Some(tray) = st.tray.as_mut() {
-                tray.add();
-            }
             st.owned_taskbar = HWND::default();
             st.last_dock_rect = DockRect::default();
+            (st.tray.clone(), st.vm.tooltip.clone())
+        };
+        if let Some(tray) = tray {
+            tray.add(&tip);
         }
         sync_dock_geometry(&rc);
         return LRESULT(0);
     }
 
     match msg {
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            rc.borrow_mut().paint();
+            paint_dock(&rc);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -641,11 +674,12 @@ unsafe extern "system" fn dock_wndproc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            {
+            let old_rt = {
                 let mut st = rc.borrow_mut();
-                st.rt = None;
                 st.last_dock_rect = DockRect::default();
-            }
+                st.rt.take()
+            };
+            drop(old_rt);
             sync_dock_geometry(&rc);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -751,9 +785,12 @@ unsafe extern "system" fn dock_wndproc(
             LRESULT(0)
         }
         WM_APP_BALLOON => {
-            let items = rc.borrow().state.drain_balloons();
-            let st = rc.borrow();
-            if let Some(tray) = &st.tray {
+            let (state, tray) = {
+                let st = rc.borrow();
+                (st.state.clone(), st.tray.clone())
+            };
+            let items = state.drain_balloons();
+            if let Some(tray) = tray {
                 for (title, body) in items {
                     tray.show_balloon(&title, &body);
                 }
@@ -824,17 +861,22 @@ unsafe extern "system" fn dock_wndproc(
             let _ = KillTimer(hwnd, TIMER_TICK);
             let _ = KillTimer(hwnd, TIMER_AG);
             let _ = KillTimer(hwnd, TIMER_DS);
-            let (old_flyout, old_settings, exiting, ui_thread_id) = {
+            let (old_tray, old_rt, old_flyout, old_settings, exiting, ui_thread_id) = {
                 let mut st = rc.borrow_mut();
                 st.state.ui_hwnd.store(0, Ordering::SeqCst);
-                st.tray = None;
                 (
+                    st.tray.take(),
+                    st.rt.take(),
                     st.flyout_hwnd.take(),
                     st.settings_hwnd.take(),
                     st.state.exiting.load(Ordering::SeqCst),
                     st.ui_thread_id,
                 )
             };
+            if let Some(tray) = old_tray {
+                tray.remove();
+            }
+            drop(old_rt);
             if let Some(fh) = old_flyout {
                 if IsWindow(fh).as_bool() {
                     let _ = DestroyWindow(fh);

@@ -555,7 +555,7 @@ fn bind_quota_group_tile(group: Option<&QuotaGroupSummary>) -> TileViewModel {
         "—".to_string()
     };
 
-    let (percent, bar_color_rgb) = match pair.effective() {
+    let (percent, bar_color_rgb) = match pair.session_primary() {
         Some(f) => {
             let p = (f * 100.0).clamp(0.0, 100.0);
             (p, color_for_percent(p))
@@ -578,15 +578,15 @@ fn bind_legacy_tile(
     let display = group.map(|g| g.display_name.as_str()).unwrap_or("—");
     let pair = resolve_windows(snapshot, group.map(|g| g.family.as_str()));
 
-    let (value, effective) = if pair.has_any() {
-        (format_pair(&pair), pair.effective())
+    let (value, primary) = if pair.has_any() {
+        (format_pair(&pair), pair.session_primary())
     } else if let Some(legacy) = group.and_then(|g| g.remaining_fraction) {
         (format!("{:.0}% / –", legacy * 100.0), Some(legacy))
     } else {
         ("—".to_string(), None)
     };
 
-    let (percent, bar_color_rgb) = match effective {
+    let (percent, bar_color_rgb) = match primary {
         Some(f) => {
             let p = (f * 100.0).clamp(0.0, 100.0);
             (p, color_for_percent(p))

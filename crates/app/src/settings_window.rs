@@ -449,32 +449,69 @@ fn try_save_settings(rc: &Rc<RefCell<SettingsState>>) -> bool {
     true
 }
 
-impl SettingsState {
-    fn ensure_rt(&mut self) -> Option<ID2D1HwndRenderTarget> {
-        if let Some(rt) = &self.rt {
-            return Some(rt.clone());
-        }
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut rc);
-        }
-        let w = (rc.right - rc.left).max(1) as u32;
-        let h = (rc.bottom - rc.top).max(1) as u32;
-        let dpi = dpi_for_hwnd(self.hwnd) as f32;
-        match self.d2d.create_hwnd_target(self.hwnd, w, h, dpi) {
-            Ok(rt) => {
-                self.rt = Some(rt.clone());
-                Some(rt)
-            }
-            Err(_) => None,
-        }
+struct SettingsPaintCtx {
+    d2d: Rc<D2dResources>,
+    focused_edit: usize,
+    key_status: String,
+    status_text: String,
+    currencies: Vec<String>,
+    currency_idx: usize,
+    monitors: Vec<(String, String)>,
+    monitor_idx: usize,
+    hide_fullscreen: bool,
+    start_with_windows: bool,
+    hover: HoverTarget,
+}
+
+fn ensure_settings_rt(rc: &Rc<RefCell<SettingsState>>) -> Option<ID2D1HwndRenderTarget> {
+    let (hwnd, d2d, existing) = {
+        let st = rc.borrow();
+        (st.hwnd, st.d2d.clone(), st.rt.clone())
+    };
+    if let Some(rt) = existing {
+        return Some(rt);
     }
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rect);
+    }
+    let w = (rect.right - rect.left).max(1) as u32;
+    let h = (rect.bottom - rect.top).max(1) as u32;
+    let dpi = dpi_for_hwnd(hwnd) as f32;
+    let rt = d2d.create_hwnd_target(hwnd, w, h, dpi).ok()?;
+    let prev = rc.borrow_mut().rt.replace(rt.clone());
+    drop(prev);
+    Some(rt)
+}
 
-    fn paint(&mut self) {
-        let Some(rt) = self.ensure_rt() else {
-            return;
-        };
+fn paint_settings(rc: &Rc<RefCell<SettingsState>>) {
+    let Some(rt) = ensure_settings_rt(rc) else {
+        return;
+    };
+    let ctx = {
+        let st = rc.borrow();
+        SettingsPaintCtx {
+            d2d: st.d2d.clone(),
+            focused_edit: st.focused_edit,
+            key_status: st.key_status.clone(),
+            status_text: st.status_text.clone(),
+            currencies: st.currencies.clone(),
+            currency_idx: st.currency_idx,
+            monitors: st.monitors.clone(),
+            monitor_idx: st.monitor_idx,
+            hide_fullscreen: st.hide_fullscreen,
+            start_with_windows: st.start_with_windows,
+            hover: st.hover,
+        }
+    };
+    if !ctx.draw(&rt) {
+        let old = rc.borrow_mut().rt.take();
+        drop(old);
+    }
+}
 
+impl SettingsPaintCtx {
+    fn draw(&self, rt: &ID2D1HwndRenderTarget) -> bool {
         unsafe {
             rt.BeginDraw();
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -709,9 +746,7 @@ impl SettingsState {
         }
 
         let end = unsafe { rt.EndDraw(None, None) };
-        if end.is_err() {
-            self.rt = None;
-        }
+        end.is_ok()
     }
 
     fn draw_dropdown(&self, rt: &ID2D1HwndRenderTarget, r: D2D_RECT_F, text: &str, hovered: bool) {
@@ -863,7 +898,7 @@ unsafe extern "system" fn settings_wndproc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            rc.borrow_mut().paint();
+            paint_settings(&rc);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -886,13 +921,14 @@ unsafe extern "system" fn settings_wndproc(
             let suggested = *(lparam.0 as *const RECT);
             let new_font = create_ui_font(new_dpi.max(96));
 
-            let (old_font, edit_key, edit_offset) = {
+            let (old_rt, old_font, edit_key, edit_offset) = {
                 let mut st = rc.borrow_mut();
-                st.rt = None;
+                let old_rt = st.rt.take();
                 let old = st.edit_font;
                 st.edit_font = new_font;
-                (old, st.edit_key, st.edit_offset)
+                (old_rt, old, st.edit_key, st.edit_offset)
             };
+            drop(old_rt);
 
             let _ = SetWindowPos(
                 hwnd,
